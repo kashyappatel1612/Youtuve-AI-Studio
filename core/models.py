@@ -1,0 +1,407 @@
+"""SQLAlchemy ORM models for YouTube AI Studio."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utc_now() -> datetime:
+    """Return current UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    """Base class for all SQLAlchemy ORM models."""
+
+
+class VideoIdea(Base):
+    """Represents a video concept, research scores, and workflow state."""
+
+    __tablename__ = "video_ideas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(150), nullable=False)
+    category: Mapped[str] = mapped_column(String(80), nullable=False, default="AI")
+    niche: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    target_audience: Mapped[str] = mapped_column(String(150), nullable=False, default="")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    competing_videos_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    search_interest_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    claim_warnings: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    relevance_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    audience_interest_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    originality_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    composite_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    scoring_rationale: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    current_stage: Mapped[str] = mapped_column(String(50), nullable=False, default="Research")
+    stage_status: Mapped[str] = mapped_column(String(50), nullable=False, default="In Progress")
+    scheduled_date: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default=None)
+    intended_privacy: Mapped[str] = mapped_column(String(30), nullable=False, default="private")
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    seo_title: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    seo_title_options_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    seo_description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    seo_tags: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    seo_hashtags: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    seo_chapters: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    metadata_preview_approved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    research_references: Mapped[list["ResearchReference"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    scripts: Mapped[list["Script"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    voiceovers: Mapped[list["Voiceover"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    media_assets: Mapped[list["MediaAsset"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    generated_videos: Mapped[list["GeneratedVideo"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    thumbnails: Mapped[list["Thumbnail"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    approval_requests: Mapped[list["ApprovalRequest"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    publishing_history: Mapped[list["PublishingHistory"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+    analytics_records: Mapped[list["Analytics"]] = relationship(
+        back_populates="idea", cascade="all, delete-orphan"
+    )
+
+
+class ResearchReference(Base):
+    """Stores verifiable external source references gathered by the Research Agent."""
+
+    __tablename__ = "research_references"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_name: Mapped[str] = mapped_column(String(80), nullable=False, default="Web Source")
+    title: Mapped[str] = mapped_column(String(250), nullable=False)
+    url: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    snippet: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reliability_note: Mapped[str] = mapped_column(String(120), nullable=False, default="Verified Reference")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="research_references")
+
+
+class Script(Base):
+    """Represents a structured Hinglish script draft associated with a VideoIdea."""
+
+    __tablename__ = "scripts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    title: Mapped[str] = mapped_column(String(150), nullable=False, default="")
+    format_type: Mapped[str] = mapped_column(String(40), nullable=False, default="Long-form (5-10m)")
+    language_style: Mapped[str] = mapped_column(String(60), nullable=False, default="Hinglish (Hindi + English)")
+    duration_target: Mapped[str] = mapped_column(String(40), nullable=False, default="6-8 minutes")
+    opening_hook: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    scenes_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    conclusion: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    cta: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    provider_name: Mapped[str] = mapped_column(String(40), nullable=False, default="manual")
+    model_name: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    word_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="Draft")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="scripts")
+
+
+class Voiceover(Base):
+    """Represents TTS voiceover settings, MP3 audio path, and SRT subtitle output."""
+
+    __tablename__ = "voiceovers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    script_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("scripts.id", ondelete="SET NULL"), nullable=True
+    )
+    provider: Mapped[str] = mapped_column(String(50), nullable=False, default="edge_tts")
+    voice_name: Mapped[str] = mapped_column(String(100), nullable=False, default="en-IN-NeerjaNeural")
+    language: Mapped[str] = mapped_column(String(40), nullable=False, default="en-IN")
+    speech_rate: Mapped[str] = mapped_column(String(20), nullable=False, default="+0%")
+    pitch: Mapped[str] = mapped_column(String(20), nullable=False, default="+0Hz")
+    pronunciation_map_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    direction_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    audio_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    subtitle_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="Pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="voiceovers")
+
+
+class MediaAsset(Base):
+    """Represents original, licensed, or authorized visual/music assets for video production."""
+
+    __tablename__ = "media_assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    asset_type: Mapped[str] = mapped_column(String(30), nullable=False, default="image")
+    file_path: Mapped[str] = mapped_column(String(350), nullable=False)
+    scene_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
+    license_status: Mapped[str] = mapped_column(String(60), nullable=False, default="Original Creation")
+    license_source: Mapped[str] = mapped_column(String(250), nullable=False, default="")
+    rights_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    idea: Mapped[Optional["VideoIdea"]] = relationship(back_populates="media_assets")
+
+
+class GeneratedVideo(Base):
+    """Represents video timeline plans, previews, validation results, and final drafts."""
+
+    __tablename__ = "generated_videos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    voiceover_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("voiceovers.id", ondelete="SET NULL"), nullable=True
+    )
+    aspect_ratio: Mapped[str] = mapped_column(String(20), nullable=False, default="16:9")
+    resolution: Mapped[str] = mapped_column(String(30), nullable=False, default="1280x720")
+    transition_style: Mapped[str] = mapped_column(String(40), nullable=False, default="fade")
+    background_music_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    music_volume: Mapped[float] = mapped_column(Float, nullable=False, default=0.15)
+    subtitle_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    preview_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    preview_approved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    production_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    output_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    engine: Mapped[str] = mapped_column(String(50), nullable=False, default="FFmpeg")
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="Disabled (Policy)")
+    policy_blocked_reason: Mapped[str] = mapped_column(
+        String(250),
+        nullable=False,
+        default="Disabled until FFmpeg is approved under Device Guard policy.",
+    )
+    validation_report_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    timeline_plan_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    ffmpeg_command: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="generated_videos")
+
+
+class Thumbnail(Base):
+    """Represents thumbnail concepts, Pillow compositions, and saved variations."""
+
+    __tablename__ = "thumbnails"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    variant_label: Mapped[str] = mapped_column(String(80), nullable=False, default="Variant A")
+    format_type: Mapped[str] = mapped_column(String(30), nullable=False, default="16:9 Long-form")
+    concept_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    overlay_text: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    subtitle_text: Mapped[str] = mapped_column(String(160), nullable=False, default="")
+    theme_palette: Mapped[str] = mapped_column(String(60), nullable=False, default="Midnight Indigo & Amber")
+    brand_name: Mapped[str] = mapped_column(String(80), nullable=False, default="YouTube AI Studio")
+    image_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    is_selected: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    composition_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="Draft")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="thumbnails")
+
+
+class ApprovalRequest(Base):
+    """Represents a human-in-the-loop approval record at Topic, Script, or Final gates."""
+
+    __tablename__ = "approval_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    gate_stage: Mapped[str] = mapped_column(String(50), nullable=False)
+    decision: Mapped[str] = mapped_column(String(40), nullable=False, default="Pending")
+    reviewer_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="approval_requests")
+
+
+class PublishingHistory(Base):
+    """Represents publishing queue / attempt history (auto-publishing disabled)."""
+
+    __tablename__ = "publishing_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    platform: Mapped[str] = mapped_column(String(30), nullable=False, default="YouTube")
+    youtube_video_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    privacy_status: Mapped[str] = mapped_column(String(30), nullable=False, default="private")
+    youtube_category_id: Mapped[str] = mapped_column(String(20), nullable=False, default="28")
+    scheduled_publish_at: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    thumbnail_uploaded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="Draft")
+    error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    idea: Mapped["VideoIdea"] = relationship(back_populates="publishing_history")
+
+
+class Analytics(Base):
+    """Schema placeholder for future real YouTube Analytics snapshots (no fake rows)."""
+
+    __tablename__ = "analytics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    metric_date: Mapped[str] = mapped_column(String(20), nullable=False)
+    youtube_video_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    source: Mapped[str] = mapped_column(String(50), nullable=False, default="YouTube Analytics API")
+    views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    watch_time_minutes: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    avg_view_duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    subscribers_gained: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    subscribers_lost: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    likes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    comments: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ctr_percent: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status_note: Mapped[str] = mapped_column(String(120), nullable=False, default="Not Connected")
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    idea: Mapped[Optional["VideoIdea"]] = relationship(back_populates="analytics_records")
+
+
+class ActivityLog(Base):
+    """Audit trail of local studio actions."""
+
+    __tablename__ = "activity_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    stage: Mapped[str] = mapped_column(String(50), nullable=False)
+    action: Mapped[str] = mapped_column(String(80), nullable=False)
+    details: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class StudioPreference(Base):
+    """Non-secret workspace preferences stored in SQLite."""
+
+    __tablename__ = "studio_preferences"
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class WeeklyContentPlan(Base):
+    """Weekly content planning slots managed manually or by APScheduler."""
+
+    __tablename__ = "weekly_content_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    week_start_date: Mapped[str] = mapped_column(String(20), nullable=False)
+    category: Mapped[str] = mapped_column(String(80), nullable=False, default="AI")
+    topic_seed: Mapped[str] = mapped_column(String(200), nullable=False)
+    target_format: Mapped[str] = mapped_column(String(40), nullable=False, default="Long-form (5-10m)")
+    intended_privacy: Mapped[str] = mapped_column(String(30), nullable=False, default="private")
+    auto_produce: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="Planned")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class Notification(Base):
+    """In-app notifications emitted when videos are ready or jobs encounter issues."""
+
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    level: Mapped[str] = mapped_column(String(20), nullable=False, default="info")
+    title: Mapped[str] = mapped_column(String(150), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_read: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class AutomationJobLog(Base):
+    """Audit trail for APScheduler background job runs and retries."""
+
+    __tablename__ = "automation_job_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    job_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    trigger_source: Mapped[str] = mapped_column(String(40), nullable=False, default="scheduler")
+    status: Mapped[str] = mapped_column(String(50), nullable=False)
+    details: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    ran_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

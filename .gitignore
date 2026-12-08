@@ -1,0 +1,37 @@
+# Virtual environment
+.venv/
+venv/
+
+# Environment variables, credentials & OAuth tokens
+.env
+*.env.local
+credentials/*
+!credentials/.gitkeep
+!credentials/README.md
+client_secrets*.json
+token*.json
+
+# Local runtime data, media outputs & logs
+data/*.db
+data/*.db-journal
+data/*.db-wal
+logs/*.log*
+content/audio/*.mp3
+content/subtitles/*.srt
+content/thumbnails/*.png
+content/thumbnails/*.jpg
+content/previews/*.mp4
+content/drafts/*.mp4
+content/assets/*
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

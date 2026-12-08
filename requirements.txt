@@ -1,0 +1,12 @@
+# Core lightweight dependencies for YouTube AI Studio
+# Tested on Windows with Python 3.14, 4 GB RAM, Device Guard safe.
+streamlit==1.68.0
+pillow==13.0.0
+python-dotenv==1.2.4
+requests==2.34.2
+sqlalchemy==2.1.10
+edge-tts==7.4.2
+apscheduler==3.11.3
+
+# Optional video composition dependency (install only after FFmpeg is approved by IT):
+# moviepy>=2.0.0
