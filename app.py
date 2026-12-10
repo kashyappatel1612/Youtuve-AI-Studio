@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import Callable
 
 import streamlit as st
+
+import core.database as _db_mod
+import core.models as _models_mod
+import ui.layout as _layout_mod
+
+if not hasattr(_models_mod.VideoIdea, "is_archived"):
+    _models_mod = importlib.reload(_models_mod)
+if not hasattr(_db_mod, "CURRENT_SCHEMA_VERSION") or not hasattr(_db_mod, "ensure_schema_current"):
+    _db_mod = importlib.reload(_db_mod)
+if not hasattr(_layout_mod, "render_workspace_stepper"):
+    _layout_mod = importlib.reload(_layout_mod)
 
 from config.settings import AppConfig, ensure_runtime_dirs, load_config
 from core.database import CURRENT_SCHEMA_VERSION, ensure_schema_current, get_video_idea, init_db, list_video_ideas
