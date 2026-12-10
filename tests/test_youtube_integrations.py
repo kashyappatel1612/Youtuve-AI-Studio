@@ -20,7 +20,7 @@ from core.exceptions import (
     WorkflowPolicyError,
     YouTubeQuotaError,
 )
-from core.logger import setup_logging
+from core.logger import reset_logging, setup_logging
 from services.thumbnail_service import create_thumbnail_variations
 from services.youtube_analytics_service import (
     fetch_channel_analytics_report,
@@ -87,6 +87,7 @@ class TestYouTubeIntegrations(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
+        reset_logging()
         url = db.get_database_url(self.db_path)
         engine = db._ENGINE_CACHE.pop(url, None)
         db._SESSION_CACHE.pop(url, None)
@@ -271,6 +272,56 @@ class TestYouTubeIntegrations(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["youtube_video_id"], "YT_VIDEO_999")
         self.assertEqual(history[0]["scheduled_publish_at"], "2027-01-15T14:30:00Z")
+
+    @patch("services.youtube_client.requests.request")
+    def test_upload_succeeds_even_if_thumbnail_returns_403(self, mock_req: MagicMock) -> None:
+        save_tokens(
+            self.config,
+            {"access_token": "TOKEN_UP", "refresh_token": "REF", "expires_at": int(time.time()) + 3600},
+        )
+        idea_id = db.create_video_idea(self.db_path, title="Unverified Channel Upload", category="AI")
+        draft_mp4 = self.config.drafts_dir / "idea_2_demo.mp4"
+        draft_mp4.write_bytes(b"B" * 1024)
+        db.upsert_generated_video_notes(
+            self.db_path,
+            idea_id=idea_id,
+            output_path=str(draft_mp4),
+            preview_approved=True,
+            status="Ready",
+        )
+        db.update_video_idea_fields(
+            self.db_path,
+            idea_id,
+            seo_title="Unverified Channel Upload",
+            seo_description="Demo description",
+            seo_tags="ai",
+            metadata_preview_approved=1,
+        )
+        idea = db.get_video_idea(self.db_path, idea_id)
+        assert idea is not None
+        create_thumbnail_variations(self.config, idea, format_type="16:9 Long-form")
+        db.record_approval_decision(self.db_path, idea_id, "Final Approval", "Approved", "Ship test")
+
+        init_resp = MagicMock(status_code=200, headers={"Location": "https://upload.example.com/session2"})
+        up_resp = MagicMock(status_code=200)
+        up_resp.json.return_value = {"id": "YT_VIDEO_NO_THUMB"}
+        thumb_403 = MagicMock(status_code=403, text="forbidden")
+        thumb_403.json.return_value = {
+            "error": {
+                "message": "The authenticated user doesn't have permissions to upload and set custom video thumbnails.",
+                "errors": [{"reason": "forbidden"}],
+            }
+        }
+        mock_req.side_effect = [init_resp, up_resp, thumb_403]
+
+        res = upload_approved_video(self.config, idea_id, privacy_status="private", upload_thumbnail=True)
+        self.assertEqual(res["video_id"], "YT_VIDEO_NO_THUMB")
+        self.assertFalse(res["thumbnail_uploaded"])
+        self.assertIn("403", res["thumbnail_error"])
+        history = db.list_publishing_history(self.db_path)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["youtube_video_id"], "YT_VIDEO_NO_THUMB")
+        self.assertFalse(history[0]["thumbnail_uploaded"])
 
     @patch("services.youtube_client.requests.request")
     def test_authorized_analytics_api_reports(self, mock_req: MagicMock) -> None:

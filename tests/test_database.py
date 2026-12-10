@@ -102,6 +102,33 @@ class TestDatabaseAndWorkflow(unittest.TestCase):
             self.assertEqual(session.query(PublishingHistory).count(), 0)
             self.assertEqual(session.query(Analytics).count(), 0)
 
+    def test_topic_approval_pending_reject_and_approve_persistence(self) -> None:
+        ok, _, idea_id = ps.create_topic_project(self.db_path, title="Topic Approval Gate Check")
+        self.assertTrue(ok)
+        assert idea_id is not None
+
+        ok_sub, _ = ps.submit_for_approval(self.db_path, idea_id, "Topic Approval", ffmpeg_enabled=False)
+        self.assertTrue(ok_sub)
+        pending = db.list_pending_approval_requests(self.db_path, gate_stage="Topic Approval")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["idea_id"], idea_id)
+        self.assertEqual(pending[0]["decision"], "Pending")
+
+        # Duplicate submit must not create duplicate Pending ApprovalRequest
+        ok_dup, _ = ps.submit_for_approval(self.db_path, idea_id, "Topic Approval", ffmpeg_enabled=False)
+        self.assertTrue(ok_dup)
+        self.assertEqual(len(db.list_pending_approval_requests(self.db_path, gate_stage="Topic Approval")), 1)
+
+        # Reject must block downstream stage transitions
+        ok_rej, _ = ps.submit_approval_decision(
+            self.db_path, idea_id, "Topic Approval", "Rejected", "Needs narrower angle", ffmpeg_enabled=False
+        )
+        self.assertTrue(ok_rej)
+        self.assertEqual(len(db.list_pending_approval_requests(self.db_path, gate_stage="Topic Approval")), 0)
+        ok_blocked, msg_blocked = ps.move_project_stage(self.db_path, idea_id, "Script", ffmpeg_enabled=False)
+        self.assertFalse(ok_blocked)
+        self.assertIn("rejected", msg_blocked.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

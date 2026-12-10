@@ -186,9 +186,16 @@ def get_previous_stage(stage_name: str) -> str | None:
     return WORKFLOW_STAGES[idx - 1]
 
 
-def is_approval_gate(stage_name: str) -> bool:
-    """Return True if the stage is a human approval gate."""
-    return normalize_stage_name(stage_name) in APPROVAL_GATES
+def get_active_approval_gates(require_script_approval: bool = True) -> frozenset[str]:
+    """Return active human approval gates based on strict vs. hybrid mode."""
+    if require_script_approval:
+        return APPROVAL_GATES
+    return frozenset({"Topic Approval", "Publishing Approval"})
+
+
+def is_approval_gate(stage_name: str, require_script_approval: bool = True) -> bool:
+    """Return True if the stage is an active human approval gate."""
+    return normalize_stage_name(stage_name) in get_active_approval_gates(require_script_approval)
 
 
 def validate_stage_transition(
@@ -204,6 +211,20 @@ def validate_stage_transition(
 
     if cur == tgt:
         return True, "Stage unchanged."
+
+    cur_idx = get_stage_index(cur)
+    tgt_idx = get_stage_index(tgt)
+    render_idx = get_stage_index("Video Rendering")
+
+    # Allow backward transitions for revisions/rewinds (downstream approvals are invalidated by project_service).
+    if tgt_idx < cur_idx:
+        return True, f"Stage rewound to {tgt}."
+
+    if cur_idx <= render_idx < tgt_idx and not ffmpeg_enabled:
+        return (
+            False,
+            "Video Rendering is disabled until FFmpeg is approved under Device Guard policy.",
+        )
 
     if cur == "Video Rendering" and tgt == "Thumbnail" and not ffmpeg_enabled:
         return (

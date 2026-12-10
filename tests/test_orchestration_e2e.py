@@ -232,7 +232,8 @@ class TestEndToEndOrchestration(unittest.TestCase):
         assert plan_id is not None
 
         sched_info = get_scheduler_status(self.config)
-        self.assertEqual(len(sched_info["jobs"]), 3)
+        self.assertEqual(len(sched_info["jobs"]), 4)
+        self.assertIn("shorts_monitoring", {j["id"] for j in sched_info["jobs"]})
 
         # Queue weekly plan via APScheduler job -> goes to Topic Approval (never skips)
         job_msg = run_job_immediately(self.config, "weekly_content_planner")

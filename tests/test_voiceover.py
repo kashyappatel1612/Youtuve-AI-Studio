@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from config.settings import load_config
 from core import database as db
 from core.exceptions import TTSProviderError, ValidationError
 from core.validators import validate_pronunciation_map, validate_tts_rate
+from services.project_service import move_project_stage, submit_approval_decision
 from services.tts_providers import (
     EdgeTTSProvider,
     ElevenLabsTTSProvider,
@@ -21,7 +24,7 @@ from services.tts_providers import (
     extract_spoken_narration,
     get_tts_provider,
 )
-from services.voiceover_service import generate_project_voiceover
+from services.voiceover_service import generate_project_voiceover, import_and_transcribe_voiceover
 
 
 class _StubTTSProvider(TTSProvider):
@@ -162,6 +165,111 @@ class TestVoiceoverAndTTS(unittest.TestCase):
         self.assertEqual(updated["voiceover_rate"], "+10%")
         self.assertTrue(updated["voiceover_audio_path"].endswith(".mp3"))
         self.assertTrue(updated["voiceover_subtitle_path"].endswith(".srt"))
+
+    def test_advance_to_visuals_enforces_approvals_files_and_prevents_duplicates(self) -> None:
+        idea_id = db.create_video_idea(self.db_path, title="Approval Gated Voiceover")
+        db.upsert_script(
+            self.db_path,
+            idea_id=idea_id,
+            title="Approval Gated Voiceover",
+            content="Hook line aur clean narration.",
+            word_count=5,
+        )
+
+        # Without Topic/Script approval, advancing to Visuals must fail cleanly.
+        ok_no_gate, msg_no_gate = move_project_stage(self.db_path, idea_id, "Visuals", ffmpeg_enabled=False)
+        self.assertFalse(ok_no_gate)
+        self.assertIn("topic approval", msg_no_gate.lower())
+
+        # Approve Topic Approval, then check Script Approval enforcement.
+        ok_ta, _ = move_project_stage(self.db_path, idea_id, "Topic Approval", ffmpeg_enabled=False)
+        self.assertTrue(ok_ta)
+        ok_ta_app, _ = submit_approval_decision(
+            self.db_path, idea_id, "Topic Approval", "Approved", "Good topic", ffmpeg_enabled=False
+        )
+        self.assertTrue(ok_ta_app)
+
+        ok_no_sa, msg_no_sa = move_project_stage(self.db_path, idea_id, "Visuals", ffmpeg_enabled=False)
+        self.assertFalse(ok_no_sa)
+        self.assertIn("script approval", msg_no_sa.lower())
+
+        # Approve Script Approval -> lands in Voiceover. Without MP3/SRT, Visuals must still block.
+        ok_sa, _ = move_project_stage(self.db_path, idea_id, "Script Approval", ffmpeg_enabled=False)
+        self.assertTrue(ok_sa)
+        ok_sa_app, _ = submit_approval_decision(
+            self.db_path, idea_id, "Script Approval", "Approved", "Good script", ffmpeg_enabled=False
+        )
+        self.assertTrue(ok_sa_app)
+
+        ok_no_files, msg_no_files = move_project_stage(self.db_path, idea_id, "Visuals", ffmpeg_enabled=False)
+        self.assertFalse(ok_no_files)
+        self.assertIn("mp3", msg_no_files.lower())
+
+        # Generate MP3 + SRT, then advance to Visuals.
+        idea = db.get_video_idea(self.db_path, idea_id)
+        assert idea is not None
+        ok_vo, _, _ = generate_project_voiceover(
+            config=self.config,
+            idea=idea,
+            voice_name="en-IN-NeerjaNeural",
+            provider_instance=_StubTTSProvider(),
+        )
+        self.assertTrue(ok_vo)
+
+        ok_vis, _ = move_project_stage(self.db_path, idea_id, "Visuals", ffmpeg_enabled=False)
+        self.assertTrue(ok_vis)
+        persisted = db.get_video_idea(self.db_path, idea_id)
+        assert persisted is not None
+        self.assertEqual(persisted["current_stage"], "Visuals")
+        self.assertEqual(persisted["stage_status"], "In Progress")
+
+        # Repeated transition call must not create duplicate Stage Transition logs.
+        logs_before = [
+            row for row in db.list_recent_activity(self.db_path, limit=30)
+            if row["idea_id"] == idea_id and row["action"] == "Stage Transition"
+        ]
+        ok_repeat, msg_repeat = move_project_stage(self.db_path, idea_id, "Visuals", ffmpeg_enabled=False)
+        self.assertTrue(ok_repeat)
+        self.assertIn("already at stage", msg_repeat.lower())
+        logs_after = [
+            row for row in db.list_recent_activity(self.db_path, limit=30)
+            if row["idea_id"] == idea_id and row["action"] == "Stage Transition"
+        ]
+        self.assertEqual(len(logs_before), len(logs_after))
+
+    @patch("services.transcription_service.requests.post")
+    def test_imported_mp3_is_transcribed_to_srt_and_attached(self, mock_post: MagicMock) -> None:
+        source_mp3 = self.tmp / "external.mp3"
+        source_mp3.write_bytes(b"ID3external-narration")
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "text": "Namaste, this is an imported narration.",
+            "duration": 4.0,
+            "segments": [
+                {"start": 0.0, "end": 1.5, "text": "Namaste,"},
+                {"start": 1.5, "end": 4.0, "text": "this is an imported narration."},
+            ],
+        }
+        mock_post.return_value = response
+        idea_id = db.create_video_idea(self.db_path, title="Imported MP3 Demo")
+        idea = db.get_video_idea(self.db_path, idea_id)
+        assert idea is not None
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+            ok, message, result = import_and_transcribe_voiceover(
+                self.config, idea, source_mp3, language="hi"
+            )
+
+        self.assertTrue(ok, message)
+        assert result is not None
+        self.assertEqual(result.duration_seconds, 4.0)
+        updated = db.get_video_idea(self.db_path, idea_id)
+        assert updated is not None
+        self.assertTrue(Path(updated["voiceover_audio_path"]).exists())
+        srt_path = Path(updated["voiceover_subtitle_path"])
+        self.assertTrue(srt_path.exists())
+        self.assertIn("00:00:01,500 --> 00:00:04,000", srt_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated["voiceover_status"], "Imported MP3 + Transcribed SRT")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from services.tts_providers import (
     SUPPORTED_TTS_PROVIDERS,
     extract_spoken_narration,
 )
-from services.voiceover_service import generate_project_voiceover
+from services.voiceover_service import generate_project_voiceover, import_and_transcribe_voiceover
 from ui.layout import render_page_header, render_project_selector
 
 
@@ -38,10 +38,81 @@ def render(config: AppConfig) -> None:
     if not project:
         return
 
+    audio_path_str = (project.get("voiceover_audio_path") or "").strip()
+    srt_path_str = (project.get("voiceover_subtitle_path") or "").strip()
+    audio_ready = bool(
+        audio_path_str and Path(audio_path_str).exists() and Path(audio_path_str).stat().st_size > 0
+    )
+    srt_ready = bool(
+        srt_path_str and Path(srt_path_str).exists() and Path(srt_path_str).stat().st_size > 0
+    )
+    topic_ok, _ = db.has_stage_approval(config.db_path, project["id"], ("Topic Approval",))
+    script_ok, _ = db.has_stage_approval(config.db_path, project["id"], ("Script Approval",))
+
+    st.caption(
+        f"Stage: `{project['current_stage']}` (`{project['stage_status']}`) | "
+        f"Topic Approval: `{'Approved' if topic_ok else 'Pending'}` | "
+        f"Script Approval: `{'Approved' if script_ok else 'Pending'}` | "
+        f"MP3: `{Path(audio_path_str).name if audio_ready else 'Missing'}` | "
+        f"SRT: `{Path(srt_path_str).name if srt_ready else 'Missing'}`"
+    )
+    if not (topic_ok and script_ok):
+        missing_gate = "Topic Approval" if not topic_ok else "Script Approval"
+        st.warning(
+            f"`{missing_gate}` is required in **Approval Center** before advancing to **Visuals**."
+        )
+        if st.button(f"Submit for {missing_gate}", key=f"vo_send_gate_{project['id']}"):
+            ok_g, msg_g = move_project_stage(
+                config.db_path, project["id"], missing_gate, config.ffmpeg_enabled
+            )
+            if ok_g:
+                st.session_state["selected_project_id"] = project["id"]
+                st.session_state["flash_message"] = (
+                    "success",
+                    f"{msg_g} Approve '{missing_gate}' in Approval Center to continue.",
+                )
+                st.session_state["pending_nav_page"] = "Approval Center"
+                st.rerun()
+            else:
+                st.error(msg_g)
+
     st.caption(
         "Supports Hindi and English neural voices via Edge TTS, speech speed adjustments, "
         "custom pronunciation mappings, MP3 export (`content/audio/`), and SRT subtitles (`content/subtitles/`)."
     )
+
+    st.subheader("Import MP3 & Create Timed Subtitles")
+    st.caption("Upload an existing narration MP3. The app transcribes it into SRT timestamps for the visual-video pipeline.")
+    import_col, language_col, action_col = st.columns([2, 1, 1])
+    with import_col:
+        imported_mp3 = st.file_uploader(
+            "Narration MP3", type=["mp3"], key=f"vo_import_mp3_{project['id']}"
+        )
+    with language_col:
+        transcript_language = st.selectbox(
+            "Spoken Language", options=["Auto detect", "English", "Hindi"], key=f"vo_import_lang_{project['id']}"
+        )
+    with action_col:
+        st.write("")
+        st.write("")
+        if st.button("Import & Transcribe", type="primary", key=f"vo_import_transcribe_{project['id']}"):
+            if imported_mp3 is None:
+                st.error("Choose an MP3 file first.")
+            else:
+                temp_path = config.audio_dir / f".upload_{project['id']}_{imported_mp3.name}"
+                temp_path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path.write_bytes(imported_mp3.getvalue())
+                language_code = {"Auto detect": "", "English": "en", "Hindi": "hi"}[transcript_language]
+                with st.spinner("Transcribing MP3 and creating timed SRT subtitles..."):
+                    ok, msg, _ = import_and_transcribe_voiceover(
+                        config, project, temp_path, language=language_code
+                    )
+                temp_path.unlink(missing_ok=True)
+                if ok:
+                    st.session_state["flash_message"] = ("success", msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
 
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -153,7 +224,7 @@ def render(config: AppConfig) -> None:
                     provider_override=selected_provider,
                 )
             if ok:
-                st.success(msg)
+                st.session_state["flash_message"] = ("success", msg)
                 st.rerun()
             else:
                 st.error(msg)
@@ -177,13 +248,24 @@ def render(config: AppConfig) -> None:
                 config.ffmpeg_enabled,
             )
             if ok:
-                st.info(msg)
+                st.session_state["selected_project_id"] = project["id"]
+                st.session_state.pop("video_project_select", None)
+                st.session_state["flash_message"] = (
+                    "success",
+                    f"{msg} Loaded Project #{project['id']} in Video Production with MP3 and SRT.",
+                )
+                st.session_state["pending_nav_page"] = "Video Production"
                 st.rerun()
             else:
                 st.error(msg)
 
-    audio_path_str = project.get("voiceover_audio_path", "")
-    srt_path_str = project.get("voiceover_subtitle_path", "")
+    if project["current_stage"] == "Visuals" and audio_ready and srt_ready and topic_ok and script_ok:
+        if st.button("Open Video Production", key=f"vo_open_vp_{project['id']}"):
+            st.session_state["selected_project_id"] = project["id"]
+            st.session_state.pop("video_project_select", None)
+            st.session_state["pending_nav_page"] = "Video Production"
+            st.rerun()
+
     if audio_path_str or srt_path_str:
         st.divider()
         st.subheader("Generated Voiceover Artifacts")

@@ -8,5 +8,10 @@ sqlalchemy==2.1.10
 edge-tts==7.4.2
 apscheduler==3.11.3
 
-# Optional video composition dependency (install only after FFmpeg is approved by IT):
+# Optional renderer backends (use when native ffmpeg.exe is blocked by WDAC/Device Guard or unavailable):
+# imageio-ffmpeg>=0.6.0
+# av>=12.0.0
+# opencv-python>=4.10.0
+
+# Optional video composition dependency (install only after a video backend is ready):
 # moviepy>=2.0.0

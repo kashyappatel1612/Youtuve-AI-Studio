@@ -57,6 +57,46 @@ class TestConfiguration(unittest.TestCase):
                     else:
                         os.environ[key] = val
 
+    def test_openai_provider_model_and_credentials_dir_from_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "AI_PROVIDER=openai",
+                        "OPENAI_MODEL=gpt-4o",
+                        "OPENAI_API_KEY=sk-test-placeholder",
+                        "YOUTUBE_CREDENTIALS_DIR=credentials",
+                        "FFMPEG_ENABLED=false",
+                        "AUTOMATION_ENABLED=false",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            keys = (
+                "AI_PROVIDER",
+                "OPENAI_MODEL",
+                "OPENAI_API_KEY",
+                "YOUTUBE_CREDENTIALS_DIR",
+                "FFMPEG_ENABLED",
+                "AUTOMATION_ENABLED",
+            )
+            saved_env = {k: os.environ.pop(k, None) for k in keys}
+            try:
+                cfg = load_config(env_file=env_path)
+                self.assertEqual(cfg.ai_provider, "openai")
+                self.assertEqual(cfg.openai_model, "gpt-4o")
+                self.assertTrue(cfg.openai_api_key_set)
+                self.assertEqual(cfg.credentials_dir.name, "credentials")
+                self.assertFalse(cfg.ffmpeg_enabled)
+                self.assertFalse(cfg.automation_enabled)
+            finally:
+                for key, val in saved_env.items():
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+
 
 if __name__ == "__main__":
     unittest.main()

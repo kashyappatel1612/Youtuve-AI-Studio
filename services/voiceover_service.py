@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from typing import Any
 
 from config.settings import AppConfig
@@ -11,6 +12,7 @@ from core import database as db
 from core.exceptions import StudioError
 from core.logger import get_logger
 from core.validators import validate_pronunciation_map, validate_tts_rate
+from services.project_service import invalidate_downstream_approvals
 from services.tts_providers import (
     CURATED_VOICES,
     TTSProvider,
@@ -18,6 +20,7 @@ from services.tts_providers import (
     extract_spoken_narration,
     get_tts_provider,
 )
+from services.transcription_service import TranscriptionResult, transcribe_mp3_to_srt
 
 logger = get_logger("voiceover_service")
 
@@ -25,6 +28,48 @@ logger = get_logger("voiceover_service")
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", value.strip().lower()).strip("_")
     return slug[:40] or "video"
+
+
+def import_and_transcribe_voiceover(
+    config: AppConfig,
+    idea: dict[str, Any],
+    uploaded_mp3_path: Path,
+    language: str = "",
+) -> tuple[bool, str, TranscriptionResult | None]:
+    """Store an external MP3, generate timed SRT, and attach both to a project."""
+    try:
+        slug = _slugify(idea.get("title", "project"))
+        mp3_path = config.audio_dir / f"idea_{idea['id']}_{slug}_imported.mp3"
+        srt_path = config.subtitles_dir / f"idea_{idea['id']}_{slug}_imported.srt"
+        mp3_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(uploaded_mp3_path, mp3_path)
+        result = transcribe_mp3_to_srt(config, mp3_path, language=language)
+        srt_path.parent.mkdir(parents=True, exist_ok=True)
+        srt_path.write_text(result.srt_text, encoding="utf-8")
+        db.upsert_voiceover(
+            db_path=config.db_path,
+            idea_id=int(idea["id"]),
+            provider=result.provider,
+            voice_name="Imported MP3",
+            language=language or "auto",
+            audio_path=str(mp3_path),
+            subtitle_path=str(srt_path),
+            duration_seconds=result.duration_seconds,
+            status="Imported MP3 + Transcribed SRT",
+        )
+        invalidate_downstream_approvals(
+            config.db_path, int(idea["id"]), "Video Rendering", "External MP3/SRT imported"
+        )
+        db.log_activity(
+            db_path=config.db_path,
+            idea_id=int(idea["id"]),
+            stage="Voiceover",
+            action="External MP3 Transcribed",
+            details=f"{result.provider}/{result.model}; {result.duration_seconds:.1f}s",
+        )
+        return True, f"Imported {mp3_path.name} and generated timed subtitles {srt_path.name}.", result
+    except (StudioError, OSError) as exc:
+        return False, str(exc), None
 
 
 def generate_project_voiceover(
@@ -80,6 +125,12 @@ def generate_project_voiceover(
             subtitle_path=str(result.srt_path),
             duration_seconds=result.duration_seconds,
             status="Generated (MP3 + SRT)",
+        )
+        invalidate_downstream_approvals(
+            config.db_path,
+            int(idea["id"]),
+            "Video Rendering",
+            "Voiceover audio/SRT regenerated",
         )
         db.log_activity(
             db_path=config.db_path,

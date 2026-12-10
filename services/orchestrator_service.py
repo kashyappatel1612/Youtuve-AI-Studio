@@ -19,21 +19,25 @@ from core.exceptions import (
 )
 from core.logger import get_logger
 from services.ai_providers import AIProvider
-from services.asset_service import save_uploaded_authorized_asset
-from services.project_service import move_project_stage
+from services.auto_visuals_service import run_auto_visuals_for_idea
+from services.project_service import _is_script_approval_required, move_project_stage
+from services.quality_audit_service import run_quality_audit
+from services.script_agent import generate_hinglish_script, save_generated_script
 from services.seo_service import (
     confirm_metadata_preview,
     generate_ai_seo_package,
     generate_local_seo_package,
     save_seo_package,
 )
+from services.shorts_optimizer_service import is_shorts_project, optimize_shorts_project
 from services.thumbnail_service import create_thumbnail_variations
 from services.tts_providers import TTSProvider
 from services.video_production_service import (
-    approve_production_preview,
+    assemble_auto_visuals_video,
     render_video_artifact,
     save_production_plan,
 )
+from services.visual_sourcing_service import source_visual_assets_for_idea
 from services.voiceover_service import generate_project_voiceover
 
 logger = get_logger("orchestrator")
@@ -166,6 +170,8 @@ def queue_weekly_plan_for_approval(config: AppConfig, plan_id: int) -> tuple[boo
         niche=plan["category"],
         notes=plan["notes"] or f"Planned for week starting {plan['week_start_date']}",
         scheduled_date=plan["week_start_date"],
+        source_type="manual",
+        target_format=plan.get("target_format", "Long-form (5-10m)"),
     )
     db.update_video_idea_fields(
         config.db_path,
@@ -184,23 +190,97 @@ def queue_weekly_plan_for_approval(config: AppConfig, plan_id: int) -> tuple[boo
     return True, f"Queued Project #{idea_id} for Topic Approval.", idea_id
 
 
+def run_automated_script_for_idea(
+    config: AppConfig,
+    idea_id: int,
+    provider_instance: AIProvider | None = None,
+    require_script_approval: bool | None = None,
+) -> tuple[bool, str]:
+    """Generate Hinglish script automatically after Topic Approval (honoring script gate policy)."""
+    topic_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Topic Approval",))
+    if not topic_ok:
+        raise WorkflowPolicyError(
+            f"Script automation blocked: Project #{idea_id} has not passed Topic Approval."
+        )
+
+    idea = db.get_video_idea(config.db_path, idea_id)
+    if not idea:
+        return False, f"Project #{idea_id} not found."
+
+    if not idea.get("script_draft"):
+        fmt = idea.get("target_format") or idea.get("script_format") or "Long-form (5-10m)"
+        def _do_script() -> None:
+            res = generate_hinglish_script(
+                config=config,
+                idea=idea,
+                format_type=fmt,
+                provider_instance=provider_instance,
+            )
+            ok_s, msg_s = save_generated_script(config.db_path, idea_id, res)
+            if not ok_s:
+                raise AIProviderError(msg_s)
+
+        run_step_with_retries(config, idea_id, "Script", "AI Hinglish Script", _do_script)
+
+    need_script_gate = _is_script_approval_required(config.db_path, require_script_approval)
+    if need_script_gate:
+        script_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Script Approval",))
+        if not script_ok:
+            move_project_stage(
+                config.db_path,
+                idea_id,
+                "Script Approval",
+                config.ffmpeg_enabled,
+                require_script_approval=True,
+            )
+            db.create_notification(
+                db_path=config.db_path,
+                idea_id=idea_id,
+                level="info",
+                title=f"Script Ready for Approval: {idea['title']}",
+                message=f"AI generated a script for Project #{idea_id}; awaiting Script Approval.",
+            )
+            return True, f"Script generated for Project #{idea_id}; awaiting Script Approval."
+
+    move_project_stage(
+        config.db_path,
+        idea_id,
+        "Voiceover",
+        config.ffmpeg_enabled,
+        require_script_approval=need_script_gate,
+    )
+    return True, f"Script ready for Project #{idea_id}; moved to Voiceover."
+
+
 def run_automated_production_for_idea(
     config: AppConfig,
     idea_id: int,
     tts_provider_instance: TTSProvider | None = None,
     ai_provider_instance: AIProvider | None = None,
     use_ai_for_seo: bool = False,
+    require_script_approval: bool | None = None,
 ) -> tuple[bool, str]:
-    """Automate Voiceover -> Visuals -> Rendering Plan -> Thumbnail -> SEO -> Final Preview -> Publishing Approval.
+    """Automate Script (when hybrid) -> Voiceover -> Visuals -> Rendering Plan -> Thumbnail -> SEO -> Final Preview -> Publishing Approval.
 
-    CRITICAL: Never bypasses Topic Approval, Script Approval, or Publishing Approval.
+    CRITICAL: Never bypasses Topic Approval or Publishing Approval (and enforces Script Approval when required).
     """
+    idea = db.get_video_idea(config.db_path, idea_id)
+    if not idea:
+        return False, f"Project #{idea_id} not found."
+
     topic_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Topic Approval",))
+    if require_script_approval is not None:
+        need_script_gate = require_script_approval
+    elif is_shorts_project(idea):
+        # 2-gate workflow for Shorts: Topic Selection Approval -> Automatic pipeline -> Final Publishing Approval.
+        need_script_gate = False
+    else:
+        need_script_gate = _is_script_approval_required(config.db_path, None)
     script_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Script Approval",))
-    if not (topic_ok and script_ok):
+    if not topic_ok or (need_script_gate and not script_ok):
         msg = (
-            f"Approval gate required: Project #{idea_id} lacks both Topic Approval ({topic_ok}) "
-            f"and Script Approval ({script_ok}). Automation will never bypass human approval."
+            f"Approval gate required: Project #{idea_id} lacks Topic Approval ({topic_ok}) "
+            f"or Script Approval ({script_ok}). Automation will never bypass human approval."
         )
         db.log_activity(
             db_path=config.db_path,
@@ -211,15 +291,28 @@ def run_automated_production_for_idea(
         )
         raise WorkflowPolicyError(msg)
 
-    idea = db.get_video_idea(config.db_path, idea_id)
-    if not idea:
-        return False, f"Project #{idea_id} not found."
-
     if not idea.get("script_draft"):
-        return False, f"Project #{idea_id} has no script draft to produce."
+        if not need_script_gate:
+            ok_sc, msg_sc = run_automated_script_for_idea(
+                config,
+                idea_id,
+                provider_instance=ai_provider_instance,
+                require_script_approval=False,
+            )
+            if not ok_sc:
+                return False, msg_sc
+            idea = db.get_video_idea(config.db_path, idea_id) or idea
+        else:
+            return False, f"Project #{idea_id} has no script draft to produce."
 
     # 1. Voiceover (MP3 + SRT)
-    move_project_stage(config.db_path, idea_id, "Voiceover", config.ffmpeg_enabled)
+    move_project_stage(
+        config.db_path,
+        idea_id,
+        "Voiceover",
+        config.ffmpeg_enabled,
+        require_script_approval=need_script_gate,
+    )
     if not idea.get("voiceover_audio_path") or not Path(idea["voiceover_audio_path"]).exists():
         def _do_vo() -> None:
             ok_vo, msg_vo, _ = generate_project_voiceover(
@@ -234,17 +327,38 @@ def run_automated_production_for_idea(
 
         run_step_with_retries(config, idea_id, "Voiceover", "TTS Voiceover", _do_vo)
 
-    # 2. Visuals
+    # 2. Visuals (Auto Visuals when VISUAL_MODE != manual, else Pillow/stock fallback)
     idea = db.get_video_idea(config.db_path, idea_id) or idea
-    move_project_stage(config.db_path, idea_id, "Visuals", config.ffmpeg_enabled)
-    visual_assets = [a for a in (idea.get("media_assets") or []) if a.get("asset_type") in {"image", "video"}]
-    if not visual_assets:
-        _create_default_original_scene_visual(config, idea)
+    move_project_stage(
+        config.db_path,
+        idea_id,
+        "Visuals",
+        config.ffmpeg_enabled,
+        require_script_approval=need_script_gate,
+    )
+    used_auto_visuals = False
+    if config.visual_mode != "manual":
+        allow_ext = ai_provider_instance is None or getattr(ai_provider_instance, "provider_name", "") == "gemini"
+        av_res = run_auto_visuals_for_idea(
+            config,
+            idea,
+            allow_external_apis=allow_ext,
+            flag_for_approval=False,
+        )
+        used_auto_visuals = bool(av_res.get("ok") and av_res.get("scenes"))
+    else:
+        source_visual_assets_for_idea(config, idea, prefer_stock_api=True)
 
-    # 3. Video Rendering Plan (+ live render only if FFmpeg is approved)
+    # 3. Video Rendering Plan (+ live render / Auto Visuals final.mp4 if FFmpeg is enabled)
     idea = db.get_video_idea(config.db_path, idea_id) or idea
-    move_project_stage(config.db_path, idea_id, "Video Rendering", config.ffmpeg_enabled)
-    aspect = "9:16" if idea.get("script_format") == "Shorts (30-60s)" else "16:9"
+    move_project_stage(
+        config.db_path,
+        idea_id,
+        "Video Rendering",
+        config.ffmpeg_enabled,
+        require_script_approval=need_script_gate,
+    )
+    aspect = "9:16" if (idea.get("script_format") == "Shorts (30-60s)" or idea.get("target_format") == "Shorts (30-60s)") else "16:9"
     resolution = "1080x1920" if aspect == "9:16" else "1280x720"
     ok_plan, msg_plan, _, report = save_production_plan(
         config=config,
@@ -258,27 +372,39 @@ def run_automated_production_for_idea(
         return False, f"Video validation failed: {msg_plan} ({'; '.join(report.errors)})"
 
     if config.ffmpeg_enabled:
-        render_video_artifact(
-            config=config,
-            idea=idea,
-            aspect_ratio=aspect,
-            resolution=resolution,
-            transition_style="fade",
-            preview_only=True,
-        )
-        approve_production_preview(config, idea_id)
-        idea = db.get_video_idea(config.db_path, idea_id) or idea
-        render_video_artifact(
-            config=config,
-            idea=idea,
-            aspect_ratio=aspect,
-            resolution=resolution,
-            transition_style="fade",
-            preview_only=False,
-        )
-    else:
-        # Mark preview approved on the validated storyboard/audio plan when FFmpeg is policy-disabled
-        approve_production_preview(config, idea_id)
+        if used_auto_visuals:
+            ok_asm, msg_asm, _ = assemble_auto_visuals_video(
+                config=config,
+                idea_id=idea_id,
+                aspect_ratio=aspect,
+                resolution=resolution,
+                flag_for_approval=False,
+            )
+            if not ok_asm:
+                return False, f"Auto Visuals assembly failed: {msg_asm}"
+        else:
+            ok_prev, msg_prev, _ = render_video_artifact(
+                config=config,
+                idea=idea,
+                aspect_ratio=aspect,
+                resolution=resolution,
+                transition_style="fade",
+                preview_only=True,
+            )
+            if not ok_prev:
+                return False, f"Preview render failed: {msg_prev}"
+            idea = db.get_video_idea(config.db_path, idea_id) or idea
+            ok_fin, msg_fin, _ = render_video_artifact(
+                config=config,
+                idea=idea,
+                aspect_ratio=aspect,
+                resolution=resolution,
+                transition_style="fade",
+                preview_only=False,
+                allow_automated_draft=True,
+            )
+            if not ok_fin:
+                return False, f"Draft video render failed: {msg_fin}"
 
     # 4. Thumbnail (Pillow variations)
     idea = db.get_video_idea(config.db_path, idea_id) or idea
@@ -307,10 +433,39 @@ def run_automated_production_for_idea(
         )
     confirm_metadata_preview(config.db_path, idea_id)
 
-    # 6. Final Preview -> Publishing Approval (STOP here for human sign-off!)
-    move_project_stage(config.db_path, idea_id, "Final Preview", config.ffmpeg_enabled, new_status="Ready")
+    # 6. Quality Audit + AI Shorts Viral Optimization -> Final Preview -> Publishing Approval (Gate 2)
+    qa_report = run_quality_audit(config, idea_id, save_to_db=True)
+    effective_blockers = list(qa_report.blocking_issues)
+    idea = db.get_video_idea(config.db_path, idea_id) or idea
+    if is_shorts_project(idea):
+        shorts_opt = optimize_shorts_project(
+            config,
+            idea_id,
+            provider_instance=ai_provider_instance,
+            allow_ai=(ai_provider_instance is not None),
+            allow_web_research=False,
+            save_to_db=True,
+        )
+        effective_blockers = list(dict.fromkeys([*effective_blockers, *(shorts_opt.get("critical_failures") or [])]))
+
     move_project_stage(
-        config.db_path, idea_id, "Publishing Approval", config.ffmpeg_enabled, new_status="Pending Approval"
+        config.db_path,
+        idea_id,
+        "Final Preview",
+        config.ffmpeg_enabled,
+        new_status="Ready" if not effective_blockers else "Blocked",
+        require_script_approval=need_script_gate,
+    )
+    if effective_blockers:
+        return False, "Quality audit failed: " + "; ".join(effective_blockers)
+
+    move_project_stage(
+        config.db_path,
+        idea_id,
+        "Publishing Approval",
+        config.ffmpeg_enabled,
+        new_status="Pending Approval",
+        require_script_approval=need_script_gate,
     )
 
     db.create_notification(

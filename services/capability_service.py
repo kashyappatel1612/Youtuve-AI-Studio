@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
-import shutil
-import subprocess
 from dataclasses import dataclass
-from pathlib import Path
 
 from config.settings import AppConfig
 from services.ai_providers import get_ai_provider
+from services.renderer_backends import (
+    RendererProbeSummary,
+    get_cached_probe_summary,
+    probe_renderer_backends,
+    resolve_native_ffmpeg_path,
+)
 from services.tts_providers import get_tts_provider
 from services.youtube_auth import get_auth_status
 
@@ -22,13 +25,13 @@ class CapabilityStatus:
     available: bool
     status_label: str
     details: str
+    selected_backend: str | None = None
+    probe_summary: RendererProbeSummary | None = None
 
 
 def resolve_ffmpeg_binary(config: AppConfig) -> str:
     """Return configured or PATH ffmpeg executable path without executing it."""
-    if config.ffmpeg_path:
-        return config.ffmpeg_path
-    return shutil.which("ffmpeg") or ""
+    return resolve_native_ffmpeg_path(config)
 
 
 def is_moviepy_installed() -> bool:
@@ -37,8 +40,9 @@ def is_moviepy_installed() -> bool:
 
 
 def get_ffmpeg_status(config: AppConfig, probe_execution: bool = False) -> CapabilityStatus:
-    """Return FFmpeg readiness without bypassing Device Guard policy."""
+    """Return multi-backend renderer readiness without bypassing Device Guard policy."""
     if not config.ffmpeg_enabled:
+        summary = probe_renderer_backends(config, probe_execution=False)
         return CapabilityStatus(
             name="FFmpeg Video Engine",
             available=False,
@@ -47,49 +51,38 @@ def get_ffmpeg_status(config: AppConfig, probe_execution: bool = False) -> Capab
                 "Live video rendering is disabled until FFmpeg is approved under "
                 "organization Device Guard policy (FFMPEG_ENABLED=false)."
             ),
+            selected_backend=None,
+            probe_summary=summary,
         )
 
-    detected_path = resolve_ffmpeg_binary(config)
-    if not detected_path or not Path(detected_path).exists():
+    summary = (
+        probe_renderer_backends(config, probe_execution=True)
+        if probe_execution
+        else (get_cached_probe_summary(config) or probe_renderer_backends(config, probe_execution=False))
+    )
+
+    if summary.selected_backend is not None:
+        label = (
+            "Enabled"
+            if summary.selected_backend == "ffmpeg"
+            else f"Ready ({summary.selected_backend})"
+        )
         return CapabilityStatus(
             name="FFmpeg Video Engine",
-            available=False,
-            status_label="Missing Binary",
-            details="FFMPEG_ENABLED=true, but no valid FFmpeg binary path was found.",
+            available=True,
+            status_label=label,
+            details=summary.plain_reason,
+            selected_backend=summary.selected_backend,
+            probe_summary=summary,
         )
-
-    if probe_execution:
-        try:
-            proc = subprocess.run(
-                [detected_path, "-version"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return CapabilityStatus(
-                    name="FFmpeg Video Engine",
-                    available=False,
-                    status_label="Blocked by Policy",
-                    details=(
-                        f"FFmpeg at '{detected_path}' failed to execute "
-                        f"(code {proc.returncode}): {(proc.stderr or proc.stdout).strip()[:200]}"
-                    ),
-                )
-        except OSError as exc:
-            return CapabilityStatus(
-                name="FFmpeg Video Engine",
-                available=False,
-                status_label="Blocked by Policy",
-                details=f"OS/Application Control blocked FFmpeg execution: {exc}",
-            )
 
     return CapabilityStatus(
         name="FFmpeg Video Engine",
-        available=True,
-        status_label="Enabled",
-        details=f"Approved FFmpeg binary ready: {detected_path}",
+        available=False,
+        status_label="Blocked by Policy" if summary.policy_blocked else "Unavailable",
+        details=summary.plain_reason,
+        selected_backend=None,
+        probe_summary=summary,
     )
 
 

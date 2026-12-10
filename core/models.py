@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -41,6 +41,14 @@ class VideoIdea(Base):
     stage_status: Mapped[str] = mapped_column(String(50), nullable=False, default="In Progress")
     scheduled_date: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default=None)
     intended_privacy: Mapped[str] = mapped_column(String(30), nullable=False, default="private")
+    source_type: Mapped[str] = mapped_column(String(30), nullable=False, default="manual")
+    target_format: Mapped[str] = mapped_column(String(40), nullable=False, default="Long-form (5-10m)")
+    schedule_rule_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("channel_schedule_rules.id", ondelete="SET NULL"), nullable=True
+    )
+    target_publish_at_utc: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    dedupe_key: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
     seo_title: Mapped[str] = mapped_column(String(100), nullable=False, default="")
@@ -50,6 +58,8 @@ class VideoIdea(Base):
     seo_hashtags: Mapped[str] = mapped_column(String(300), nullable=False, default="")
     seo_chapters: Mapped[str] = mapped_column(Text, nullable=False, default="")
     metadata_preview_approved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    made_for_kids: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    selected_hook: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -126,6 +136,7 @@ class Script(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
     word_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(40), nullable=False, default="Draft")
+    is_active: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -183,6 +194,10 @@ class MediaAsset(Base):
     width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    provider: Mapped[str] = mapped_column(String(40), nullable=False, default="manual_upload")
+    external_id: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    attribution_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     idea: Mapped[Optional["VideoIdea"]] = relationship(back_populates="media_assets")
@@ -271,6 +286,8 @@ class ApprovalRequest(Base):
     gate_stage: Mapped[str] = mapped_column(String(50), nullable=False)
     decision: Mapped[str] = mapped_column(String(40), nullable=False, default="Pending")
     reviewer_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    approved_snapshot_json: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_superseded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -320,6 +337,11 @@ class Analytics(Base):
     likes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     comments: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     ctr_percent: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    snapshot_window: Mapped[str] = mapped_column(String(20), nullable=False, default="daily")
+    engaged_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    viewed_vs_swiped_percent: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    avg_percentage_viewed: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    shares: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     status_note: Mapped[str] = mapped_column(String(120), nullable=False, default="Not Connected")
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
@@ -405,3 +427,110 @@ class AutomationJobLog(Base):
     details: Mapped[str] = mapped_column(Text, nullable=False, default="")
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     ran_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class SchemaMigration(Base):
+    """Tracks applied SQLite schema migrations by version."""
+
+    __tablename__ = "schema_migrations"
+
+    version: Mapped[str] = mapped_column(String(60), primary_key=True)
+    description: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class ChannelScheduleRule(Base):
+    """Customizable publishing frequency and format mix rules."""
+
+    __tablename__ = "channel_schedule_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    is_active: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    cadence_type: Mapped[str] = mapped_column(String(30), nullable=False, default="weekly")
+    interval_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
+    days_of_week_json: Mapped[str] = mapped_column(Text, nullable=False, default='["mon","thu"]')
+    publish_time_local: Mapped[str] = mapped_column(String(10), nullable=False, default="18:00")
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Kolkata")
+    format_mix_json: Mapped[str] = mapped_column(Text, nullable=False, default='{"Long-form (5-10m)": 1}')
+    categories_json: Mapped[str] = mapped_column(Text, nullable=False, default='["AI","Technology"]')
+    default_privacy: Mapped[str] = mapped_column(String(30), nullable=False, default="private")
+    upload_mode: Mapped[str] = mapped_column(String(40), nullable=False, default="youtube_schedule_publishAt")
+    lead_time_days: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class PipelineJob(Base):
+    """Durable SQLite-backed job queue for out-of-process hybrid automation workers."""
+
+    __tablename__ = "pipeline_jobs"
+    __table_args__ = (
+        Index("ix_pipeline_jobs_claim", "status", "run_after", "priority"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    job_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="queued")
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
+    run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    locked_by: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class QualityReport(Base):
+    """Automated QA, claim safety, duration, SEO, and copyright audit report."""
+
+    __tablename__ = "quality_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    overall_status: Mapped[str] = mapped_column(String(30), nullable=False, default="failed")
+    score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    checks_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    blocking_issues_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    audit_kind: Mapped[str] = mapped_column(String(30), nullable=False, default="standard")
+    readiness_breakdown_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    optimization_payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    eligibility_status: Mapped[str] = mapped_column(String(40), nullable=False, default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class PublishScheduleQueue(Base):
+    """Post-approval scheduled publishing queue bound to a signed Publishing Approval."""
+
+    __tablename__ = "publish_schedule_queue"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    approval_request_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("approval_requests.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_privacy: Mapped[str] = mapped_column(String(30), nullable=False, default="private")
+    target_publish_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    upload_mode: Mapped[str] = mapped_column(String(40), nullable=False, default="youtube_schedule_publishAt")
+    youtube_category_id: Mapped[str] = mapped_column(String(20), nullable=False, default="28")
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="scheduled")
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )

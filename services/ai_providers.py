@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -255,17 +256,34 @@ class GeminiProvider(AIProvider):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
 
         logger.info("Calling Gemini provider", extra={"context": {"model": self.model_name}})
-        try:
-            resp = requests.post(
-                url,
-                params={"key": self._api_key},
-                json=payload,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except requests.RequestException as exc:
-            raise AIProviderError(f"Gemini API request failed: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                resp = requests.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": self._api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                    timeout=self.timeout,
+                )
+                if resp.status_code in (429, 503, 504) and attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt < 2 and isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                safe_err = str(exc).replace(self._api_key, "***") if self._api_key else str(exc)
+                raise AIProviderError(f"Gemini API request failed: {safe_err}") from exc
+        else:
+            safe_err = str(last_exc).replace(self._api_key, "***") if self._api_key and last_exc else str(last_exc)
+            raise AIProviderError(f"Gemini API request failed: {safe_err}")
 
         candidates = data.get("candidates") or []
         if not candidates:
@@ -306,3 +324,45 @@ def get_ai_provider(
         model_name=(model_override or config.gemini_model).strip(),
         timeout=config.ai_request_timeout,
     )
+
+
+def generate_with_fallback(
+    config: AppConfig,
+    system_prompt: str,
+    user_prompt: str,
+    json_mode: bool = False,
+    temperature: float = 0.5,
+    provider_order: tuple[str, ...] | None = None,
+) -> tuple[str, str, str]:
+    """Try configured AI provider and fall back across other configured providers on failure.
+
+    Returns (response_text, provider_name, model_name).
+    """
+    primary = (config.ai_provider or "ollama").strip().lower()
+    order = provider_order or tuple(dict.fromkeys([primary, "gemini", "openai", "ollama"]))
+    errors: list[str] = []
+
+    for pname in order:
+        if pname not in SUPPORTED_PROVIDERS:
+            continue
+        provider = get_ai_provider(config, provider_override=pname)
+        configured, msg = provider.is_configured()
+        if not configured:
+            errors.append(f"{pname}: {msg}")
+            continue
+        try:
+            text = provider.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_mode=json_mode,
+                temperature=temperature,
+            )
+            return text, provider.provider_name, provider.model_name
+        except AIProviderError as exc:
+            errors.append(f"{pname}: {exc}")
+            logger.warning(
+                "AI provider failed; trying fallback",
+                extra={"context": {"provider": pname, "error": str(exc)}},
+            )
+
+    raise AIProviderError("All AI providers failed: " + " | ".join(errors))

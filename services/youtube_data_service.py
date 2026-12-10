@@ -10,6 +10,9 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import ValidationError, WorkflowPolicyError, YouTubeAPIError
 from core.logger import get_logger
+from services.asset_service import verify_assets_for_production
+from services.project_service import compute_file_sha256
+from services.seo_service import validate_seo_quality
 from services.youtube_client import execute_youtube_request
 
 logger = get_logger("youtube_data")
@@ -190,6 +193,7 @@ def upload_approved_video(
     scheduled_publish_at: str = "",
     upload_thumbnail: bool = True,
     allow_public_override: bool = False,
+    allow_reupload: bool = False,
     chunk_size: int = 4 * 1024 * 1024,
     progress_callback: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
@@ -200,6 +204,14 @@ def upload_approved_video(
             f"Upload blocked: Video #{idea_id} does not have an Approved 'Final Approval' record in SQLite."
         )
 
+    if not allow_reupload:
+        existing_upload = db.has_completed_youtube_upload(config.db_path, idea_id)
+        if existing_upload:
+            raise WorkflowPolicyError(
+                f"Upload blocked: Video #{idea_id} was already uploaded to YouTube "
+                f"(video_id={existing_upload['youtube_video_id']}, status={existing_upload['status']})."
+            )
+
     idea = db.get_video_idea(config.db_path, idea_id)
     if not idea:
         raise ValidationError(f"VideoIdea #{idea_id} not found.")
@@ -208,6 +220,32 @@ def upload_approved_video(
         raise WorkflowPolicyError("Upload blocked: Production preview has not been approved yet.")
     if not idea.get("metadata_preview_approved"):
         raise WorkflowPolicyError("Upload blocked: SEO metadata preview has not been confirmed yet.")
+
+    latest_qa = db.get_latest_quality_report(config.db_path, idea_id)
+    if latest_qa is not None and (
+        latest_qa.get("blocking_issues") or latest_qa.get("eligibility_status") == "blocked"
+    ):
+        blockers = "; ".join(str(b) for b in (latest_qa.get("blocking_issues") or [])[:3])
+        raise WorkflowPolicyError(
+            "Upload blocked due to unresolved critical quality or copyright failures"
+            + (f": {blockers}" if blockers else ".")
+        )
+
+    if idea.get("media_assets"):
+        assets_ok, asset_errors = verify_assets_for_production(list(idea["media_assets"]))
+        if not assets_ok:
+            raise WorkflowPolicyError("Upload blocked (asset licensing): " + "; ".join(asset_errors))
+
+    seo_report = validate_seo_quality(
+        idea=idea,
+        seo_title=(idea.get("seo_title") or idea.get("title") or ""),
+        seo_description=(idea.get("seo_description") or ""),
+        seo_tags=(idea.get("seo_tags") or ""),
+        seo_hashtags=(idea.get("seo_hashtags") or ""),
+        seo_chapters=(idea.get("seo_chapters") or ""),
+    )
+    if not seo_report.passed:
+        raise WorkflowPolicyError("Upload blocked (SEO validation): " + "; ".join(seo_report.errors))
 
     video_path_str = idea.get("video_output_path") or ""
     video_path = Path(video_path_str) if video_path_str else None
@@ -226,6 +264,25 @@ def upload_approved_video(
             "Public upload requires explicit confirmation. Test first with 'private' or 'unlisted'."
         )
 
+    snapshot = (approval_info or {}).get("approved_snapshot") or {}
+    if snapshot:
+        snap_title = str(snapshot.get("seo_title") or "").strip()
+        cur_title = (idea.get("seo_title") or idea.get("title") or "").strip()
+        if snap_title and cur_title != snap_title:
+            raise WorkflowPolicyError(
+                "Upload blocked: Title changed after Publishing Approval. Re-approve in Approval Center."
+            )
+        snap_sha = str(snapshot.get("video_sha256") or "").strip()
+        if snap_sha and compute_file_sha256(video_path) != snap_sha:
+            raise WorkflowPolicyError(
+                "Upload blocked: Video file changed after Publishing Approval. Re-approve in Approval Center."
+            )
+        snap_priv = str(snapshot.get("intended_privacy") or "private")
+        if not cleaned_publish_at and snap_priv in {"private", "unlisted"} and chosen_privacy == "public":
+            raise WorkflowPolicyError(
+                "Upload blocked: Cannot escalate privacy to 'public' after Publishing Approval."
+            )
+
     cat_id = youtube_category_id if youtube_category_id in YOUTUBE_CATEGORIES else "28"
     title = (idea.get("seo_title") or idea.get("title") or "").strip()[:100]
     description = (idea.get("seo_description") or "").strip()[:5000]
@@ -233,7 +290,7 @@ def upload_approved_video(
 
     status_block: dict[str, Any] = {
         "privacyStatus": chosen_privacy,
-        "selfDeclaredMadeForKids": False,
+        "selfDeclaredMadeForKids": bool(idea.get("made_for_kids", False)),
     }
     if cleaned_publish_at:
         status_block["publishAt"] = cleaned_publish_at
@@ -298,11 +355,36 @@ def upload_approved_video(
         raise YouTubeAPIError("Resumable upload completed without returning a YouTube video ID.")
 
     thumb_uploaded = False
+    thumbnail_error = ""
     selected_thumb = idea.get("selected_thumbnail")
     if upload_thumbnail and selected_thumb and selected_thumb.get("image_path"):
         thumb_path = Path(selected_thumb["image_path"])
         if thumb_path.exists():
-            thumb_uploaded = upload_custom_thumbnail(config, uploaded_video_id, thumb_path)
+            try:
+                thumb_uploaded = upload_custom_thumbnail(config, uploaded_video_id, thumb_path)
+            except YouTubeAPIError as exc:
+                # Video upload itself already succeeded; never drop or re-upload the video because of thumbnails.set 403/permission limits.
+                thumbnail_error = str(exc)
+                logger.warning(
+                    "Video uploaded but custom thumbnail was rejected by YouTube",
+                    extra={
+                        "context": {
+                            "idea_id": idea_id,
+                            "video_id": uploaded_video_id,
+                            "error": thumbnail_error[:240],
+                        }
+                    },
+                )
+                db.create_notification(
+                    db_path=config.db_path,
+                    idea_id=idea_id,
+                    title="Custom Thumbnail Requires Channel Verification",
+                    message=(
+                        f"Video {uploaded_video_id} uploaded, but YouTube rejected thumbnails.set: "
+                        f"{thumbnail_error} Enable Intermediate Features (phone verification) in YouTube Studio."
+                    ),
+                    level="warning",
+                )
 
     status_label = "Scheduled" if cleaned_publish_at else f"Uploaded ({chosen_privacy})"
     db.record_publishing_attempt(
@@ -329,6 +411,7 @@ def upload_approved_video(
                 "idea_id": idea_id,
                 "video_id": uploaded_video_id,
                 "privacy": chosen_privacy,
+                "thumbnail_uploaded": thumb_uploaded,
                 "approval_id": (approval_info or {}).get("id"),
             }
         },
@@ -338,5 +421,6 @@ def upload_approved_video(
         "privacy_status": chosen_privacy,
         "scheduled_publish_at": cleaned_publish_at,
         "thumbnail_uploaded": thumb_uploaded,
+        "thumbnail_error": thumbnail_error,
         "url": f"https://www.youtube.com/watch?v={uploaded_video_id}",
     }

@@ -13,10 +13,20 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
 from core.logger import get_logger
+from services.job_queue_service import (
+    claim_next_job,
+    complete_job,
+    enqueue_job,
+    fail_job,
+    reap_expired_jobs,
+)
 from services.orchestrator_service import (
     queue_weekly_plan_for_approval,
     run_automated_production_for_idea,
+    run_automated_script_for_idea,
 )
+from services.project_service import _is_script_approval_required
+from services.shorts_monitoring_service import run_post_publish_monitoring
 from services.youtube_analytics_service import fetch_channel_analytics_report
 from services.youtube_auth import get_auth_status
 
@@ -50,9 +60,10 @@ def weekly_content_planner_job(config: AppConfig, trigger_source: str = "schedul
 
 
 def approved_production_runner_job(config: AppConfig, trigger_source: str = "scheduler") -> str:
-    """Produce ONLY content plans/ideas that have both Topic Approval and Script Approval."""
+    """Produce content plans/ideas that passed required upstream gates (never bypasses approval)."""
     plans = db.list_weekly_plans(config.db_path, limit=50)
     produced = 0
+    scripted = 0
     skipped = 0
     failed = 0
 
@@ -65,14 +76,34 @@ def approved_production_runner_job(config: AppConfig, trigger_source: str = "sch
         if idea["current_stage"] in {"Script", "Voiceover", "Visuals"} and idea["stage_status"] == "In Progress":
             candidate_ids.add(int(idea["id"]))
 
+    need_script_gate = _is_script_approval_required(config.db_path)
+
     for idea_id in sorted(candidate_ids):
         topic_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Topic Approval",))
-        script_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Script Approval",))
-        if not (topic_ok and script_ok):
+        if not topic_ok:
             skipped += 1
             continue
+
+        script_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Script Approval",))
+        idea_obj = db.get_video_idea(config.db_path, idea_id)
+        if need_script_gate and not script_ok:
+            if idea_obj and not idea_obj.get("script_draft"):
+                try:
+                    ok_s, _ = run_automated_script_for_idea(config, idea_id, require_script_approval=True)
+                    if ok_s:
+                        scripted += 1
+                        continue
+                except StudioError as exc:
+                    failed += 1
+                    logger.warning("Automated script generation failed", extra={"context": {"idea_id": idea_id, "error": str(exc)}})
+                    continue
+            skipped += 1
+            continue
+
         try:
-            ok, msg = run_automated_production_for_idea(config, idea_id)
+            ok, msg = run_automated_production_for_idea(
+                config, idea_id, require_script_approval=need_script_gate
+            )
             if ok:
                 produced += 1
                 for p in plans:
@@ -85,7 +116,7 @@ def approved_production_runner_job(config: AppConfig, trigger_source: str = "sch
             failed += 1
             logger.warning("Automated production failed", extra={"context": {"idea_id": idea_id, "error": str(exc)}})
 
-    summary = f"Produced: {produced}, Skipped (awaiting approval): {skipped}, Failed: {failed}"
+    summary = f"Produced: {produced}, Scripted (awaiting Script Approval): {scripted}, Skipped (awaiting approval): {skipped}, Failed: {failed}"
     db.log_automation_job(
         db_path=config.db_path,
         job_id="approved_production_runner",
@@ -95,6 +126,102 @@ def approved_production_runner_job(config: AppConfig, trigger_source: str = "sch
         details=summary,
     )
     return summary
+
+
+def enqueue_due_production_jobs(config: AppConfig) -> int:
+    """Enqueue durable PipelineJob items for Topic-Approved projects ready for production."""
+    need_script_gate = _is_script_approval_required(config.db_path)
+    enqueued = 0
+    for idea in db.list_video_ideas(config.db_path):
+        idea_id = int(idea["id"])
+        if idea["current_stage"] not in {"Script", "Voiceover", "Visuals"} or idea["stage_status"] != "In Progress":
+            continue
+        topic_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Topic Approval",))
+        if not topic_ok:
+            continue
+        script_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Script Approval",))
+        if need_script_gate and not script_ok and idea.get("script_draft"):
+            continue
+        _, created = enqueue_job(
+            db_path=config.db_path,
+            job_type="production_pipeline",
+            idea_id=idea_id,
+            payload={"use_ai_for_seo": True},
+            priority=40,
+        )
+        if created:
+            enqueued += 1
+    return enqueued
+
+
+def execute_pipeline_job(config: AppConfig, job: dict[str, Any]) -> str:
+    """Dispatch a claimed PipelineJob to the appropriate service handler."""
+    jtype = job["job_type"]
+    idea_id = job.get("idea_id")
+    payload = job.get("payload") or {}
+
+    if jtype == "production_pipeline":
+        if idea_id is None:
+            raise ValueError("production_pipeline job requires idea_id.")
+        need_script_gate = _is_script_approval_required(config.db_path)
+        topic_ok, _ = db.has_stage_approval(config.db_path, int(idea_id), ("Topic Approval",))
+        if not topic_ok:
+            return f"Skipped Project #{idea_id}: Topic Approval missing."
+        script_ok, _ = db.has_stage_approval(config.db_path, int(idea_id), ("Script Approval",))
+        idea = db.get_video_idea(config.db_path, int(idea_id))
+        if need_script_gate and not script_ok:
+            if idea and not idea.get("script_draft"):
+                _, msg_s = run_automated_script_for_idea(config, int(idea_id), require_script_approval=True)
+                return msg_s
+            return f"Skipped Project #{idea_id}: Script Approval pending."
+        ok, msg = run_automated_production_for_idea(
+            config,
+            int(idea_id),
+            use_ai_for_seo=bool(payload.get("use_ai_for_seo", False)),
+            require_script_approval=need_script_gate,
+        )
+        if not ok:
+            raise StudioError(msg)
+        return msg
+
+    if jtype == "analytics_sync":
+        return analytics_sync_job(config, trigger_source="worker")
+
+    if jtype == "topic_discovery":
+        from services.topic_discovery_agent import run_scheduled_topic_discovery
+
+        return run_scheduled_topic_discovery(config, trigger_source="worker")
+
+    if jtype == "publish_upload":
+        from services.publishing_scheduler_service import process_single_scheduled_publish
+
+        if idea_id is None:
+            raise ValueError("publish_upload job requires idea_id.")
+        return process_single_scheduled_publish(config, int(idea_id))
+
+    raise ValueError(f"Unhandled job_type: {jtype}")
+
+
+def process_queued_jobs(
+    config: AppConfig,
+    worker_id: str = "studio-worker",
+    max_jobs: int = 5,
+) -> dict[str, int]:
+    """Reap expired leases, then claim and execute up to `max_jobs` queued jobs."""
+    reap_expired_jobs(config.db_path)
+    stats = {"completed": 0, "failed": 0}
+    for _ in range(max(1, max_jobs)):
+        job = claim_next_job(config.db_path, worker_id=worker_id)
+        if job is None:
+            break
+        try:
+            summary = execute_pipeline_job(config, job)
+            complete_job(config.db_path, int(job["id"]), details=summary)
+            stats["completed"] += 1
+        except Exception as exc:  # noqa: BLE001
+            fail_job(config.db_path, int(job["id"]), str(exc))
+            stats["failed"] += 1
+    return stats
 
 
 def analytics_sync_job(config: AppConfig, trigger_source: str = "scheduler") -> str:
@@ -113,7 +240,8 @@ def analytics_sync_job(config: AppConfig, trigger_source: str = "scheduler") -> 
 
     try:
         rows = fetch_channel_analytics_report(config)
-        msg = f"Synced {len(rows)} daily analytics row(s)."
+        mon = run_post_publish_monitoring(config, trigger_source=trigger_source)
+        msg = f"Synced {len(rows)} daily analytics row(s). {mon['message']}"
         db.log_automation_job(
             db_path=config.db_path,
             job_id="analytics_sync",
@@ -133,6 +261,20 @@ def analytics_sync_job(config: AppConfig, trigger_source: str = "scheduler") -> 
             details=str(exc),
         )
         return f"Analytics sync failed: {exc}"
+
+
+def shorts_monitoring_job(config: AppConfig, trigger_source: str = "scheduler") -> str:
+    """Periodic 1h/3h/6h/24h/48h/7d Shorts snapshot collector (strictly read-only on YouTube videos)."""
+    res = run_post_publish_monitoring(config, trigger_source=trigger_source)
+    db.log_automation_job(
+        db_path=config.db_path,
+        job_id="shorts_monitoring",
+        job_name="Shorts Performance Monitor (1h-7d)",
+        trigger_source=trigger_source,
+        status="Success" if res["ok"] else "Skipped / Partial",
+        details=res["message"],
+    )
+    return res["message"]
 
 
 def get_scheduler(config: AppConfig, start_if_enabled: bool = False) -> BackgroundScheduler:
@@ -171,6 +313,14 @@ def _configure_default_jobs(scheduler: BackgroundScheduler, config: AppConfig) -
         args=[config, "scheduler"],
         id="analytics_sync",
         name="YouTube Analytics Sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        shorts_monitoring_job,
+        trigger=IntervalTrigger(minutes=30),
+        args=[config, "scheduler"],
+        id="shorts_monitoring",
+        name="Shorts Performance Monitor (1h-7d)",
         replace_existing=True,
     )
 
@@ -222,4 +372,6 @@ def run_job_immediately(config: AppConfig, job_id: str) -> str:
         return approved_production_runner_job(config, trigger_source="manual")
     if job_id == "analytics_sync":
         return analytics_sync_job(config, trigger_source="manual")
+    if job_id == "shorts_monitoring":
+        return shorts_monitoring_job(config, trigger_source="manual")
     raise ValueError(f"Unknown automation job: {job_id}")

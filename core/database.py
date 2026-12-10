@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -20,11 +22,16 @@ from core.models import (
     ApprovalRequest,
     AutomationJobLog,
     Base,
+    ChannelScheduleRule,
     GeneratedVideo,
     MediaAsset,
     Notification,
+    PipelineJob,
     PublishingHistory,
+    PublishScheduleQueue,
+    QualityReport,
     ResearchReference,
+    SchemaMigration,
     Script,
     StudioPreference,
     Thumbnail,
@@ -55,7 +62,15 @@ _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
         "seo_hashtags": "VARCHAR(300) NOT NULL DEFAULT ''",
         "seo_chapters": "TEXT NOT NULL DEFAULT ''",
         "metadata_preview_approved": "INTEGER NOT NULL DEFAULT 0",
+        "made_for_kids": "INTEGER NOT NULL DEFAULT 0",
+        "selected_hook": "TEXT NOT NULL DEFAULT ''",
         "intended_privacy": "VARCHAR(30) NOT NULL DEFAULT 'private'",
+        "source_type": "VARCHAR(30) NOT NULL DEFAULT 'manual'",
+        "target_format": "VARCHAR(40) NOT NULL DEFAULT 'Long-form (5-10m)'",
+        "schedule_rule_id": "INTEGER",
+        "target_publish_at_utc": "DATETIME",
+        "content_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "dedupe_key": "VARCHAR(160) NOT NULL DEFAULT ''",
         "retry_count": "INTEGER NOT NULL DEFAULT 0",
         "last_error": "TEXT NOT NULL DEFAULT ''",
     },
@@ -69,6 +84,7 @@ _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
         "cta": "TEXT NOT NULL DEFAULT ''",
         "provider_name": "VARCHAR(40) NOT NULL DEFAULT 'manual'",
         "model_name": "VARCHAR(100) NOT NULL DEFAULT ''",
+        "is_active": "INTEGER NOT NULL DEFAULT 1",
     },
     "voiceovers": {
         "language": "VARCHAR(40) NOT NULL DEFAULT 'en-IN'",
@@ -112,6 +128,27 @@ _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
         "subscribers_lost": "INTEGER",
         "likes": "INTEGER",
         "comments": "INTEGER",
+        "snapshot_window": "VARCHAR(20) NOT NULL DEFAULT 'daily'",
+        "engaged_views": "INTEGER",
+        "viewed_vs_swiped_percent": "FLOAT",
+        "avg_percentage_viewed": "FLOAT",
+        "shares": "INTEGER",
+    },
+    "quality_reports": {
+        "audit_kind": "VARCHAR(30) NOT NULL DEFAULT 'standard'",
+        "readiness_breakdown_json": "TEXT NOT NULL DEFAULT '{}'",
+        "optimization_payload_json": "TEXT NOT NULL DEFAULT '{}'",
+        "eligibility_status": "VARCHAR(40) NOT NULL DEFAULT 'pending'",
+    },
+    "media_assets": {
+        "sha256": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "provider": "VARCHAR(40) NOT NULL DEFAULT 'manual_upload'",
+        "external_id": "VARCHAR(120) NOT NULL DEFAULT ''",
+        "attribution_text": "TEXT NOT NULL DEFAULT ''",
+    },
+    "approval_requests": {
+        "approved_snapshot_json": "TEXT NOT NULL DEFAULT ''",
+        "is_superseded": "INTEGER NOT NULL DEFAULT 0",
     },
 }
 
@@ -143,6 +180,8 @@ def get_engine(db_path: Path) -> Engine:
         def _set_sqlite_pragma(dbapi_conn: Any, _record: Any) -> None:
             cursor = dbapi_conn.cursor()
             cursor.execute("PRAGMA foreign_keys=ON;")
+            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA busy_timeout=10000;")
             cursor.close()
 
         _ENGINE_CACHE[url] = engine
@@ -182,12 +221,49 @@ def session_scope(db_path: Path) -> Iterator[Session]:
         session.close()
 
 
+def _record_schema_migrations(engine: Engine) -> None:
+    """Record applied schema migration milestones and ensure indexes."""
+    migrations = (
+        ("001_foundation_columns", "Ensure legacy foundation columns exist"),
+        ("002_hybrid_automation_schema", "Add WAL mode, queue, schedule rules, QA, approval snapshots, and analytics index"),
+        ("003_shorts_optimization_and_monitoring", "Add Shorts optimization breakdown, audience/hook metadata, and Shorts analytics snapshot fields"),
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_analytics_dedupe "
+                "ON analytics (metric_date, youtube_video_id, source)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_video_ideas_dedupe_key "
+                "ON video_ideas (dedupe_key)"
+            )
+        )
+        existing = {
+            row[0]
+            for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
+        }
+        now_iso = utc_now().strftime("%Y-%m-%d %H:%M:%S")
+        for ver, desc in migrations:
+            if ver not in existing:
+                conn.execute(
+                    text(
+                        "INSERT INTO schema_migrations (version, description, applied_at) "
+                        "VALUES (:v, :d, :ts)"
+                    ),
+                    {"v": ver, "d": desc, "ts": now_iso},
+                )
+
+
 def init_db(db_path: Path) -> None:
-    """Create all SQLAlchemy tables and apply lightweight column migrations."""
+    """Create all SQLAlchemy tables and apply lightweight versioned migrations."""
     try:
         engine = get_engine(db_path)
         Base.metadata.create_all(bind=engine)
         _ensure_sqlite_columns(engine)
+        _record_schema_migrations(engine)
         logger.info(
             "SQLAlchemy SQLite database initialized",
             extra={"context": {"db_path": str(db_path)}},
@@ -232,6 +308,10 @@ def _serialize_asset(asset: MediaAsset) -> dict[str, Any]:
         "width": asset.width,
         "height": asset.height,
         "duration_seconds": asset.duration_seconds,
+        "sha256": asset.sha256,
+        "provider": asset.provider,
+        "external_id": asset.external_id,
+        "attribution_text": asset.attribution_text,
         "created_at": _format_dt(asset.created_at),
     }
 
@@ -295,6 +375,12 @@ def _serialize_idea(
         "stage_status": idea.stage_status,
         "scheduled_date": idea.scheduled_date,
         "intended_privacy": idea.intended_privacy,
+        "source_type": idea.source_type,
+        "target_format": idea.target_format,
+        "schedule_rule_id": idea.schedule_rule_id,
+        "target_publish_at_utc": _format_dt(idea.target_publish_at_utc),
+        "content_hash": idea.content_hash,
+        "dedupe_key": idea.dedupe_key,
         "retry_count": idea.retry_count,
         "last_error": idea.last_error,
         "seo_title": idea.seo_title,
@@ -304,7 +390,10 @@ def _serialize_idea(
         "seo_hashtags": idea.seo_hashtags,
         "seo_chapters": idea.seo_chapters,
         "metadata_preview_approved": bool(idea.metadata_preview_approved),
+        "made_for_kids": bool(idea.made_for_kids),
+        "selected_hook": idea.selected_hook,
         "script_id": latest_script.id if latest_script else None,
+        "script_version": latest_script.version if latest_script else 0,
         "script_draft": latest_script.content if latest_script else "",
         "script_word_count": latest_script.word_count if latest_script else 0,
         "script_format": latest_script.format_type if latest_script else "Long-form (5-10m)",
@@ -369,7 +458,16 @@ def _serialize_idea(
 
 
 def _latest_for_idea(session: Session, model: type[Any], idea_id: int) -> Any:
-    """Fetch the most recent child record for a given VideoIdea."""
+    """Fetch the most recent active child record for a given VideoIdea."""
+    if model is Script:
+        active = session.execute(
+            select(Script)
+            .where(Script.idea_id == idea_id, Script.is_active == 1)
+            .order_by(Script.version.desc(), Script.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if active is not None:
+            return active
     return session.execute(
         select(model).where(model.idea_id == idea_id).order_by(model.id.desc()).limit(1)
     ).scalar_one_or_none()
@@ -405,6 +503,12 @@ def _thumbnails_for_idea(session: Session, idea_id: int) -> list[Thumbnail]:
     )
 
 
+def compute_dedupe_key(title: str) -> str:
+    """Normalize a topic title for duplicate topic detection."""
+    tokens = re.findall(r"[a-z0-9]+", (title or "").lower())
+    return " ".join(tokens)[:160]
+
+
 def create_video_idea(
     db_path: Path,
     title: str,
@@ -422,6 +526,10 @@ def create_video_idea(
     composite_score: float | None = None,
     scoring_rationale: str = "",
     references: list[dict[str, str]] | None = None,
+    source_type: str = "manual",
+    target_format: str = "Long-form (5-10m)",
+    schedule_rule_id: int | None = None,
+    target_publish_at_utc: datetime | None = None,
 ) -> int:
     """Create a VideoIdea with optional AI research metadata and references."""
     with session_scope(db_path) as session:
@@ -442,6 +550,11 @@ def create_video_idea(
             current_stage="Research",
             stage_status="In Progress",
             scheduled_date=scheduled_date,
+            source_type=source_type[:30],
+            target_format=target_format[:40],
+            schedule_rule_id=schedule_rule_id,
+            target_publish_at_utc=target_publish_at_utc,
+            dedupe_key=compute_dedupe_key(title),
         )
         session.add(idea)
         session.flush()
@@ -535,6 +648,12 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
         "stage_status",
         "scheduled_date",
         "intended_privacy",
+        "source_type",
+        "target_format",
+        "schedule_rule_id",
+        "target_publish_at_utc",
+        "content_hash",
+        "dedupe_key",
         "retry_count",
         "last_error",
         "seo_title",
@@ -544,6 +663,8 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
         "seo_hashtags",
         "seo_chapters",
         "metadata_preview_approved",
+        "made_for_kids",
+        "selected_hook",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -555,6 +676,8 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
             return False
         for key, value in updates.items():
             setattr(idea, key, value)
+        if "title" in updates and "dedupe_key" not in updates:
+            idea.dedupe_key = compute_dedupe_key(str(updates["title"]))
         idea.updated_at = utc_now()
         return True
 
@@ -575,30 +698,39 @@ def upsert_script(
     provider_name: str = "manual",
     model_name: str = "",
     status: str = "Draft",
+    create_new_version: bool = False,
 ) -> int:
-    """Create or update the latest structured Script record for a VideoIdea."""
+    """Create or update the active structured Script record (versioning when requested)."""
     with session_scope(db_path) as session:
         idea = session.get(VideoIdea, idea_id)
         if idea is None:
             raise DatabaseError(f"VideoIdea #{idea_id} not found.")
         script = _latest_for_idea(session, Script, idea_id)
-        if script is None:
+        if script is None or create_new_version:
+            next_version = (int(script.version) + 1) if script is not None else 1
+            if script is not None:
+                prev_scripts = list(
+                    session.scalars(select(Script).where(Script.idea_id == idea_id)).all()
+                )
+                for prev in prev_scripts:
+                    prev.is_active = 0
             script = Script(
                 idea_id=idea_id,
-                version=1,
-                title=title or idea.title,
+                version=next_version,
+                title=title or (script.title if script else idea.title),
                 format_type=format_type,
                 language_style=language_style,
                 duration_target=duration_target,
-                opening_hook=opening_hook,
-                scenes_json=scenes_json,
-                conclusion=conclusion,
-                cta=cta,
+                opening_hook=opening_hook or (script.opening_hook if script else ""),
+                scenes_json=scenes_json if (scenes_json and scenes_json != "[]") else (script.scenes_json if script else "[]"),
+                conclusion=conclusion or (script.conclusion if script else ""),
+                cta=cta or (script.cta if script else ""),
                 provider_name=provider_name,
                 model_name=model_name,
                 content=content,
                 word_count=word_count,
                 status=status,
+                is_active=1,
             )
             session.add(script)
             session.flush()
@@ -698,6 +830,10 @@ def add_media_asset(
     width: int | None = None,
     height: int | None = None,
     duration_seconds: float | None = None,
+    sha256: str = "",
+    provider: str = "manual_upload",
+    external_id: str = "",
+    attribution_text: str = "",
 ) -> int:
     """Register a visual or audio MediaAsset with licensing metadata in SQLite."""
     with session_scope(db_path) as session:
@@ -712,6 +848,10 @@ def add_media_asset(
             width=width,
             height=height,
             duration_seconds=duration_seconds,
+            sha256=sha256[:64],
+            provider=provider[:40],
+            external_id=external_id[:120],
+            attribution_text=attribution_text,
         )
         session.add(asset)
         session.flush()
@@ -965,26 +1105,136 @@ def update_thumbnail_variant(
         return True
 
 
+def supersede_approval_requests(
+    db_path: Path,
+    idea_id: int,
+    gate_stages: tuple[str, ...] | None = None,
+    reason: str = "Superseded by upstream edit or workflow rewind",
+) -> int:
+    """Mark active/pending approval requests as superseded without deleting audit history."""
+    with session_scope(db_path) as session:
+        stmt = select(ApprovalRequest).where(
+            ApprovalRequest.idea_id == idea_id,
+            ApprovalRequest.is_superseded == 0,
+        )
+        if gate_stages:
+            stmt = stmt.where(ApprovalRequest.gate_stage.in_(list(gate_stages)))
+        rows = list(session.scalars(stmt).all())
+        for req in rows:
+            req.is_superseded = 1
+        if rows:
+            session.add(
+                ActivityLog(
+                    idea_id=idea_id,
+                    stage=gate_stages[0] if gate_stages else "Approval",
+                    action="Approvals Superseded",
+                    details=f"{reason} (count={len(rows)})",
+                )
+            )
+        return len(rows)
+
+
+def create_pending_approval_request(
+    db_path: Path,
+    idea_id: int,
+    gate_stage: str,
+    reviewer_notes: str = "",
+) -> int:
+    """Create a Pending ApprovalRequest in SQLite if none is already open for this gate."""
+    now = utc_now()
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            raise DatabaseError(f"VideoIdea #{idea_id} not found.")
+        latest = session.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.idea_id == idea_id,
+                ApprovalRequest.gate_stage == gate_stage,
+                ApprovalRequest.is_superseded == 0,
+            )
+            .order_by(ApprovalRequest.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if latest is not None and latest.decision == "Pending":
+            return int(latest.id)
+
+        req = ApprovalRequest(
+            idea_id=idea_id,
+            gate_stage=gate_stage,
+            decision="Pending",
+            reviewer_notes=reviewer_notes,
+            is_superseded=0,
+            requested_at=now,
+            decided_at=None,
+        )
+        session.add(req)
+        session.flush()
+        session.add(
+            ActivityLog(
+                idea_id=idea_id,
+                stage=gate_stage,
+                action="Approval Requested",
+                details=reviewer_notes or f"Submitted for {gate_stage}",
+            )
+        )
+        req_id = int(req.id)
+
+    logger.info(
+        "Created Pending ApprovalRequest",
+        extra={"context": {"approval_id": req_id, "idea_id": idea_id, "gate": gate_stage}},
+    )
+    return req_id
+
+
 def record_approval_decision(
     db_path: Path,
     idea_id: int,
     gate_stage: str,
     decision: str,
     reviewer_notes: str = "",
+    approved_snapshot_json: str = "",
 ) -> int:
-    """Persist an ApprovalRequest decision and log the action."""
+    """Persist an ApprovalRequest decision (updating an open Pending request if present) and log the action."""
     now = utc_now()
     with session_scope(db_path) as session:
-        req = ApprovalRequest(
-            idea_id=idea_id,
-            gate_stage=gate_stage,
-            decision=decision,
-            reviewer_notes=reviewer_notes,
-            requested_at=now,
-            decided_at=now,
-        )
-        session.add(req)
-        session.flush()
+        pending = None
+        if decision != "Pending":
+            latest = session.execute(
+                select(ApprovalRequest)
+                .where(
+                    ApprovalRequest.idea_id == idea_id,
+                    ApprovalRequest.gate_stage == gate_stage,
+                    ApprovalRequest.is_superseded == 0,
+                )
+                .order_by(ApprovalRequest.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if latest is not None and latest.decision == "Pending":
+                pending = latest
+
+        if pending is not None:
+            pending.decision = decision
+            pending.reviewer_notes = reviewer_notes
+            if approved_snapshot_json:
+                pending.approved_snapshot_json = approved_snapshot_json
+            pending.decided_at = now
+            req_id = int(pending.id)
+        else:
+            req = ApprovalRequest(
+                idea_id=idea_id,
+                gate_stage=gate_stage,
+                decision=decision,
+                reviewer_notes=reviewer_notes,
+                approved_snapshot_json=approved_snapshot_json,
+                is_superseded=0,
+                requested_at=now,
+                decided_at=None if decision == "Pending" else now,
+            )
+            session.add(req)
+            session.flush()
+            req_id = int(req.id)
+
         session.add(
             ActivityLog(
                 idea_id=idea_id,
@@ -993,13 +1243,48 @@ def record_approval_decision(
                 details=reviewer_notes,
             )
         )
-        req_id = int(req.id)
 
     logger.info(
         "Recorded ApprovalRequest",
         extra={"context": {"approval_id": req_id, "idea_id": idea_id, "gate": gate_stage, "decision": decision}},
     )
     return req_id
+
+
+def list_pending_approval_requests(
+    db_path: Path,
+    gate_stage: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return active pending ApprovalRequest records joined with VideoIdea metadata."""
+    with session_scope(db_path) as session:
+        stmt = (
+            select(ApprovalRequest, VideoIdea.title, VideoIdea.current_stage, VideoIdea.stage_status)
+            .join(VideoIdea, VideoIdea.id == ApprovalRequest.idea_id)
+            .where(
+                ApprovalRequest.decision == "Pending",
+                ApprovalRequest.is_superseded == 0,
+            )
+            .order_by(ApprovalRequest.id.desc())
+            .limit(limit)
+        )
+        if gate_stage:
+            stmt = stmt.where(ApprovalRequest.gate_stage == gate_stage)
+        rows = session.execute(stmt).all()
+        return [
+            {
+                "id": req.id,
+                "idea_id": req.idea_id,
+                "project_title": title,
+                "current_stage": cur_stage,
+                "stage_status": cur_status,
+                "gate_stage": req.gate_stage,
+                "decision": req.decision,
+                "reviewer_notes": req.reviewer_notes,
+                "requested_at": _format_dt(req.requested_at),
+            }
+            for req, title, cur_stage, cur_status in rows
+        ]
 
 
 def list_approval_requests(db_path: Path, limit: int = 50) -> list[dict[str, Any]]:
@@ -1026,13 +1311,14 @@ def list_approval_requests(db_path: Path, limit: int = 50) -> list[dict[str, Any
 
 
 def has_stage_approval(db_path: Path, idea_id: int, gate_stages: tuple[str, ...]) -> tuple[bool, dict[str, Any] | None]:
-    """Return True if the latest ApprovalRequest for any matching gate_stage is 'Approved'."""
+    """Return True if the latest active ApprovalRequest for any matching gate_stage is 'Approved'."""
     with session_scope(db_path) as session:
         latest = session.execute(
             select(ApprovalRequest)
             .where(
                 ApprovalRequest.idea_id == idea_id,
                 ApprovalRequest.gate_stage.in_(list(gate_stages)),
+                ApprovalRequest.is_superseded == 0,
             )
             .order_by(ApprovalRequest.id.desc())
             .limit(1)
@@ -1044,6 +1330,7 @@ def has_stage_approval(db_path: Path, idea_id: int, gate_stages: tuple[str, ...]
             "gate_stage": latest.gate_stage,
             "decision": latest.decision,
             "reviewer_notes": latest.reviewer_notes,
+            "approved_snapshot": _parse_json_obj(latest.approved_snapshot_json, {}),
             "decided_at": _format_dt(latest.decided_at or latest.requested_at),
         }
         return latest.decision == "Approved", info
@@ -1123,27 +1410,74 @@ def list_publishing_history(db_path: Path, limit: int = 50) -> list[dict[str, An
 
 
 def save_analytics_reports(db_path: Path, rows: list[dict[str, Any]]) -> int:
-    """Persist real YouTube Analytics API report rows to SQLite."""
+    """Persist real YouTube Analytics API report rows with idea_id linking and idempotent upsert."""
     saved = 0
     with session_scope(db_path) as session:
         for item in rows:
-            session.add(
-                Analytics(
-                    idea_id=item.get("idea_id"),
-                    metric_date=str(item.get("metric_date", ""))[:20],
-                    youtube_video_id=str(item.get("youtube_video_id", ""))[:64],
-                    source="YouTube Analytics API",
-                    views=item.get("views"),
-                    watch_time_minutes=item.get("watch_time_minutes"),
-                    avg_view_duration_seconds=item.get("avg_view_duration_seconds"),
-                    subscribers_gained=item.get("subscribers_gained"),
-                    subscribers_lost=item.get("subscribers_lost"),
-                    likes=item.get("likes"),
-                    comments=item.get("comments"),
-                    ctr_percent=item.get("ctr_percent"),
-                    status_note=str(item.get("status_note", "Authorized API Report"))[:120],
+            metric_date = str(item.get("metric_date", ""))[:20]
+            yt_vid = str(item.get("youtube_video_id", ""))[:64]
+            source = str(item.get("source", "YouTube Analytics API"))[:50]
+            snap_win = str(item.get("snapshot_window", "daily"))[:20]
+            resolved_idea_id = item.get("idea_id")
+            if resolved_idea_id is None and yt_vid:
+                resolved_idea_id = session.execute(
+                    select(PublishingHistory.idea_id)
+                    .where(PublishingHistory.youtube_video_id == yt_vid)
+                    .order_by(PublishingHistory.id.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+
+            existing = session.execute(
+                select(Analytics)
+                .where(
+                    Analytics.metric_date == metric_date,
+                    Analytics.youtube_video_id == yt_vid,
+                    Analytics.source == source,
+                    Analytics.snapshot_window == snap_win,
                 )
-            )
+                .order_by(Analytics.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+            if existing is not None:
+                existing.idea_id = resolved_idea_id if resolved_idea_id is not None else existing.idea_id
+                existing.views = item.get("views")
+                existing.watch_time_minutes = item.get("watch_time_minutes")
+                existing.avg_view_duration_seconds = item.get("avg_view_duration_seconds")
+                existing.subscribers_gained = item.get("subscribers_gained")
+                existing.subscribers_lost = item.get("subscribers_lost")
+                existing.likes = item.get("likes")
+                existing.comments = item.get("comments")
+                existing.ctr_percent = item.get("ctr_percent")
+                existing.engaged_views = item.get("engaged_views")
+                existing.viewed_vs_swiped_percent = item.get("viewed_vs_swiped_percent")
+                existing.avg_percentage_viewed = item.get("avg_percentage_viewed")
+                existing.shares = item.get("shares")
+                existing.status_note = str(item.get("status_note", "Authorized API Report"))[:120]
+                existing.recorded_at = utc_now()
+            else:
+                session.add(
+                    Analytics(
+                        idea_id=resolved_idea_id,
+                        metric_date=metric_date,
+                        youtube_video_id=yt_vid,
+                        source=source,
+                        snapshot_window=snap_win,
+                        views=item.get("views"),
+                        watch_time_minutes=item.get("watch_time_minutes"),
+                        avg_view_duration_seconds=item.get("avg_view_duration_seconds"),
+                        subscribers_gained=item.get("subscribers_gained"),
+                        subscribers_lost=item.get("subscribers_lost"),
+                        likes=item.get("likes"),
+                        comments=item.get("comments"),
+                        ctr_percent=item.get("ctr_percent"),
+                        engaged_views=item.get("engaged_views"),
+                        viewed_vs_swiped_percent=item.get("viewed_vs_swiped_percent"),
+                        avg_percentage_viewed=item.get("avg_percentage_viewed"),
+                        shares=item.get("shares"),
+                        status_note=str(item.get("status_note", "Authorized API Report"))[:120],
+                    )
+                )
             saved += 1
     return saved
 
@@ -1168,7 +1502,13 @@ def list_analytics_records(db_path: Path, limit: int = 50) -> list[dict[str, Any
                 "subscribers_lost": row.subscribers_lost,
                 "likes": row.likes,
                 "comments": row.comments,
+                "snapshot_window": row.snapshot_window,
+                "engaged_views": row.engaged_views,
+                "viewed_vs_swiped_percent": row.viewed_vs_swiped_percent,
+                "avg_percentage_viewed": row.avg_percentage_viewed,
+                "shares": row.shares,
                 "status_note": row.status_note,
+                "recorded_at": _format_dt(row.recorded_at),
             }
             for row in rows
         ]
@@ -1433,3 +1773,113 @@ def set_preference(db_path: Path, key: str, value: str) -> None:
         else:
             pref.value = cleaned
             pref.updated_at = utc_now()
+
+
+def has_completed_youtube_upload(db_path: Path, idea_id: int) -> dict[str, Any] | None:
+    """Return the latest successful YouTube upload record for an idea if one exists."""
+    with session_scope(db_path) as session:
+        row = session.execute(
+            select(PublishingHistory)
+            .where(
+                PublishingHistory.idea_id == idea_id,
+                PublishingHistory.youtube_video_id != "",
+            )
+            .order_by(PublishingHistory.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return {
+            "id": row.id,
+            "youtube_video_id": row.youtube_video_id,
+            "privacy_status": row.privacy_status,
+            "status": row.status,
+            "scheduled_publish_at": row.scheduled_publish_at,
+        }
+
+
+def save_quality_report(
+    db_path: Path,
+    idea_id: int,
+    overall_status: str,
+    score: float,
+    checks: list[dict[str, Any]],
+    blocking_issues: list[str],
+    audit_kind: str = "standard",
+    readiness_breakdown: dict[str, Any] | None = None,
+    optimization_payload: dict[str, Any] | None = None,
+    eligibility_status: str = "pending",
+) -> int:
+    """Persist a QualityReport audit or Shorts readiness snapshot for a VideoIdea."""
+    with session_scope(db_path) as session:
+        rep = QualityReport(
+            idea_id=idea_id,
+            overall_status=overall_status[:30],
+            score=float(score),
+            checks_json=json.dumps(checks, ensure_ascii=False),
+            blocking_issues_json=json.dumps(blocking_issues, ensure_ascii=False),
+            audit_kind=audit_kind[:30],
+            readiness_breakdown_json=json.dumps(readiness_breakdown or {}, ensure_ascii=False),
+            optimization_payload_json=json.dumps(optimization_payload or {}, ensure_ascii=False),
+            eligibility_status=eligibility_status[:40],
+        )
+        session.add(rep)
+        session.flush()
+        return int(rep.id)
+
+
+def get_latest_quality_report(
+    db_path: Path,
+    idea_id: int,
+    audit_kind: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the most recent QualityReport (optionally filtered by audit_kind) for a VideoIdea."""
+    with session_scope(db_path) as session:
+        stmt = select(QualityReport).where(QualityReport.idea_id == idea_id)
+        if audit_kind:
+            stmt = stmt.where(QualityReport.audit_kind == audit_kind)
+        rep = session.execute(stmt.order_by(QualityReport.id.desc()).limit(1)).scalar_one_or_none()
+        if rep is None:
+            return None
+        return {
+            "id": rep.id,
+            "idea_id": rep.idea_id,
+            "overall_status": rep.overall_status,
+            "score": rep.score,
+            "checks": _parse_json_obj(rep.checks_json, []),
+            "blocking_issues": _parse_json_obj(rep.blocking_issues_json, []),
+            "audit_kind": rep.audit_kind,
+            "readiness_breakdown": _parse_json_obj(rep.readiness_breakdown_json, {}),
+            "optimization_payload": _parse_json_obj(rep.optimization_payload_json, {}),
+            "eligibility_status": rep.eligibility_status,
+            "created_at": _format_dt(rep.created_at),
+        }
+
+
+def get_all_table_row_counts(db_path: Path) -> dict[str, int]:
+    """Return row counts across all core and hybrid automation tables."""
+    models: tuple[tuple[str, type[Any]], ...] = (
+        ("Video Ideas", VideoIdea),
+        ("Research References", ResearchReference),
+        ("Scripts", Script),
+        ("Voiceovers", Voiceover),
+        ("Media Assets", MediaAsset),
+        ("Generated Videos", GeneratedVideo),
+        ("Thumbnails", Thumbnail),
+        ("Approval Requests", ApprovalRequest),
+        ("Publishing History", PublishingHistory),
+        ("Analytics", Analytics),
+        ("Activity Logs", ActivityLog),
+        ("Weekly Content Plans", WeeklyContentPlan),
+        ("Channel Schedule Rules", ChannelScheduleRule),
+        ("Pipeline Jobs", PipelineJob),
+        ("Quality Reports", QualityReport),
+        ("Publish Schedule Queue", PublishScheduleQueue),
+        ("Notifications", Notification),
+        ("Automation Job Logs", AutomationJobLog),
+    )
+    counts: dict[str, int] = {}
+    with session_scope(db_path) as session:
+        for label, model in models:
+            counts[label] = int(session.scalar(select(func.count()).select_from(model)) or 0)
+    return counts

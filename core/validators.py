@@ -23,9 +23,19 @@ SCRIPT_FORMATS: tuple[str, ...] = (
 )
 AUTHORIZED_LICENSE_STATUSES: tuple[str, ...] = (
     "Original Creation",
-    "Royalty-Free Licensed",
-    "Authorized Stock",
-    "Creative Commons Attributed",
+    "Royalty-Free",
+    "Creative Commons",
+    "Licensed / Purchased",
+    "Public Domain",
+    "Authorized Permission",
+)
+LEGACY_LICENSE_STATUS_ALIASES: dict[str, str] = {
+    "Royalty-Free Licensed": "Royalty-Free",
+    "Creative Commons Attributed": "Creative Commons",
+    "Authorized Stock": "Licensed / Purchased",
+}
+ALL_AUTHORIZED_LICENSE_STATUSES: frozenset[str] = frozenset(
+    {*AUTHORIZED_LICENSE_STATUSES, *LEGACY_LICENSE_STATUS_ALIASES.keys()}
 )
 ASPECT_RATIOS: tuple[str, ...] = ("9:16", "16:9")
 TRANSITION_STYLES: tuple[str, ...] = ("fade", "dissolve", "slideleft", "none")

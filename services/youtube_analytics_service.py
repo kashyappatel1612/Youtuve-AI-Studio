@@ -7,7 +7,7 @@ from typing import Any
 
 from config.settings import AppConfig
 from core import database as db
-from core.exceptions import ValidationError
+from core.exceptions import ValidationError, YouTubeAPIError
 from core.logger import get_logger
 from services.youtube_client import execute_youtube_request
 
@@ -139,3 +139,120 @@ def fetch_video_analytics_report(
         db.save_analytics_reports(config.db_path, parsed)
     logger.info("Fetched YouTube video analytics report", extra={"context": {"rows": len(parsed)}})
     return parsed
+
+
+def fetch_shorts_video_metrics(
+    config: AppConfig,
+    video_id: str,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    snapshot_window: str = "daily",
+    idea_id: int | None = None,
+    save_to_db: bool = True,
+) -> dict[str, Any]:
+    """Fetch Shorts-aware YouTube Analytics API v2 metrics without inventing delayed/unavailable data."""
+    vid_clean = (video_id or "").strip()
+    if not vid_clean:
+        raise ValidationError("video_id is required to fetch Shorts video analytics.")
+
+    today = date.today()
+    s_str = start_date or (today - timedelta(days=14)).isoformat()
+    e_str = end_date or today.isoformat()
+    s_clean, e_clean = _validate_date_range(s_str, e_str)
+
+    metric_sets = (
+        "views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,likes,comments,shares",
+        "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,likes,comments",
+    )
+
+    payload: dict[str, Any] = {}
+    last_err: YouTubeAPIError | None = None
+    for idx, metrics_str in enumerate(metric_sets):
+        try:
+            resp = execute_youtube_request(
+                config=config,
+                method="GET",
+                url=YOUTUBE_ANALYTICS_URL,
+                params={
+                    "ids": "channel==MINE",
+                    "startDate": s_clean,
+                    "endDate": e_clean,
+                    "metrics": metrics_str,
+                    "dimensions": "video",
+                    "filters": f"video=={vid_clean}",
+                    "maxResults": 1,
+                },
+                timeout=30,
+            )
+            payload = resp.json()
+            last_err = None
+            break
+        except YouTubeAPIError as exc:
+            last_err = exc
+            if idx == 0:
+                logger.info(
+                    "Extended Shorts metrics query unsupported on current channel/scope; trying core metrics",
+                    extra={"context": {"video_id": vid_clean, "error": str(exc)[:180]}},
+                )
+                continue
+            raise
+
+    if last_err is not None:
+        raise last_err
+
+    headers = [col.get("name", "") for col in (payload.get("columnHeaders") or [])]
+    raw_rows = payload.get("rows") or []
+
+    if not raw_rows:
+        snapshot = {
+            "idea_id": idea_id,
+            "metric_date": e_clean,
+            "youtube_video_id": vid_clean,
+            "source": "YouTube Shorts Monitor",
+            "snapshot_window": snapshot_window,
+            "views": None,
+            "engaged_views": None,
+            "viewed_vs_swiped_percent": None,
+            "watch_time_minutes": None,
+            "avg_view_duration_seconds": None,
+            "avg_percentage_viewed": None,
+            "likes": None,
+            "comments": None,
+            "shares": None,
+            "subscribers_gained": None,
+            "status_note": f"Snapshot ({snapshot_window}): Not yet available (YouTube reporting delay)",
+        }
+    else:
+        row_map = dict(zip(headers, raw_rows[0]))
+        views_val = int(row_map["views"]) if row_map.get("views") is not None else None
+        engaged_val = int(row_map["engagedViews"]) if row_map.get("engagedViews") is not None else None
+        viewed_ratio: float | None = None
+        if engaged_val is not None and views_val is not None and views_val > 0:
+            viewed_ratio = round(min(100.0, (engaged_val / views_val) * 100.0), 1)
+        elif row_map.get("averageViewPercentage") is not None:
+            # Never fabricate viewed-vs-swiped separately if API didn't return engagedViews; keep None.
+            viewed_ratio = None
+
+        snapshot = {
+            "idea_id": idea_id,
+            "metric_date": e_clean,
+            "youtube_video_id": vid_clean,
+            "source": "YouTube Shorts Monitor",
+            "snapshot_window": snapshot_window,
+            "views": views_val,
+            "engaged_views": engaged_val,
+            "viewed_vs_swiped_percent": viewed_ratio,
+            "watch_time_minutes": float(row_map["estimatedMinutesWatched"]) if row_map.get("estimatedMinutesWatched") is not None else None,
+            "avg_view_duration_seconds": float(row_map["averageViewDuration"]) if row_map.get("averageViewDuration") is not None else None,
+            "avg_percentage_viewed": float(row_map["averageViewPercentage"]) if row_map.get("averageViewPercentage") is not None else None,
+            "likes": int(row_map["likes"]) if row_map.get("likes") is not None else None,
+            "comments": int(row_map["comments"]) if row_map.get("comments") is not None else None,
+            "shares": int(row_map["shares"]) if row_map.get("shares") is not None else None,
+            "subscribers_gained": int(row_map["subscribersGained"]) if row_map.get("subscribersGained") is not None else None,
+            "status_note": f"Snapshot ({snapshot_window}) collected ({s_clean} to {e_clean})",
+        }
+
+    if save_to_db:
+        db.save_analytics_reports(config.db_path, [snapshot])
+    return snapshot

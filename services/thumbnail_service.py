@@ -188,6 +188,17 @@ def _apply_background_asset(
                 draw.rectangle([px - 6, py - 6, px + panel_w + 6, py + panel_h + 6], fill=palette.accent)
                 canvas.paste(fitted, (px, py))
                 return canvas
+            if layout_style == "Bold Split" and height > width:
+                # Place framed media panel in lower 36% for 9:16 vertical Shorts covers
+                panel_w = int(width * 0.86)
+                panel_h = int(height * 0.34)
+                fitted = ImageOps.fit(asset, (panel_w, panel_h), method=Image.Resampling.LANCZOS)
+                px = (width - panel_w) // 2
+                py = int(height * 0.56)
+                draw = ImageDraw.Draw(canvas)
+                draw.rectangle([px - 6, py - 6, px + panel_w + 6, py + panel_h + 6], fill=palette.accent)
+                canvas.paste(fitted, (px, py))
+                return canvas
 
             fitted_full = ImageOps.fit(asset, (width, height), method=Image.Resampling.LANCZOS).convert("RGBA")
             scrim = Image.new("RGBA", (width, height), (*palette.bg_primary, 178))

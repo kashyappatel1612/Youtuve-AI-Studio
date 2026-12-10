@@ -207,6 +207,112 @@ class TestVideoProductionPipeline(unittest.TestCase):
         self.assertIn("content", refreshed["video_output_path"])
         self.assertIn("drafts", refreshed["video_output_path"])
 
+    def test_asset_conditional_validation_extensions_size_limit_and_licenses(self) -> None:
+        from core.exceptions import MediaValidationError
+        from services.asset_service import (
+            MAX_ASSET_FILE_BYTES,
+            save_uploaded_authorized_asset,
+            validate_asset_submission,
+            verify_assets_for_production,
+        )
+
+        # Extension mismatch rejected across types
+        png = self._make_png_bytes(1080, 1920)
+        ok_bad_vid, msg_bad_vid, _ = save_uploaded_authorized_asset(
+            config=self.config,
+            idea_id=self.idea_id,
+            filename="clip.png",
+            raw_bytes=png,
+            asset_type="Video",
+            license_status="Original Creation",
+            usage_location="Shared / Background Music",
+        )
+        self.assertFalse(ok_bad_vid)
+        self.assertIn("mp4, mov", msg_bad_vid.lower())
+
+        ok_bad_aud, msg_bad_aud, _ = save_uploaded_authorized_asset(
+            config=self.config,
+            idea_id=self.idea_id,
+            filename="song.mp4",
+            raw_bytes=b"MP4DATA",
+            asset_type="Music / Audio",
+            license_status="Original Creation",
+            usage_location="Shared / Background Music",
+        )
+        self.assertFalse(ok_bad_aud)
+        self.assertIn("mp3, wav", msg_bad_aud.lower())
+
+        # Over 200 MB rejected cleanly
+        with self.assertRaises(MediaValidationError) as ctx_size:
+            validate_asset_submission(
+                asset_type="Image",
+                license_status="Original Creation",
+                usage_location="Shared / Background Music",
+                filename="huge.png",
+                file_size_bytes=MAX_ASSET_FILE_BYTES + 1,
+            )
+        self.assertIn("200 mb", str(ctx_size.exception).lower())
+
+        # Specific Scene forces scene_number >= 1; Shared forces None
+        _, _, scene_shared, _ = validate_asset_submission(
+            asset_type="Image",
+            license_status="Original Creation",
+            usage_location="Shared / Background Music",
+            scene_number=5,
+            filename="shared.webp",
+            file_size_bytes=128,
+        )
+        self.assertIsNone(scene_shared)
+
+        with self.assertRaises(MediaValidationError):
+            validate_asset_submission(
+                asset_type="Image",
+                license_status="Original Creation",
+                usage_location="Specific Scene",
+                scene_number=0,
+                filename="scene.png",
+                file_size_bytes=128,
+            )
+
+        # All new license options requiring source work and persist cleanly
+        for idx, lic in enumerate(
+            ("Royalty-Free", "Creative Commons", "Licensed / Purchased", "Public Domain", "Authorized Permission"),
+            start=1,
+        ):
+            ok_missing, _, _ = save_uploaded_authorized_asset(
+                config=self.config,
+                idea_id=self.idea_id,
+                filename=f"missing_{idx}.png",
+                raw_bytes=png,
+                asset_type="Image",
+                license_status=lic,
+                license_source="",
+                usage_location="Specific Scene",
+                scene_number=idx,
+            )
+            self.assertFalse(ok_missing)
+
+            ok_saved, _, aid = save_uploaded_authorized_asset(
+                config=self.config,
+                idea_id=self.idea_id,
+                filename=f"valid_{idx}.png",
+                raw_bytes=png,
+                asset_type="Image",
+                license_status=lic,
+                license_source=f"Verified Source {idx}",
+                rights_notes="Attribution verified",
+                usage_location="Specific Scene",
+                scene_number=idx,
+            )
+            self.assertTrue(ok_saved)
+            self.assertIsNotNone(aid)
+
+        # Existing/legacy licenses remain valid
+        assets = db.list_media_assets(self.db_path, self.idea_id)
+        legacy_fake_entry = {**assets[0], "license_status": "Royalty-Free Licensed"}
+        ok_verify, errs = verify_assets_for_production([*assets, legacy_fake_entry])
+        self.assertTrue(ok_verify, msg=errs)
+
 
 if __name__ == "__main__":
     unittest.main()

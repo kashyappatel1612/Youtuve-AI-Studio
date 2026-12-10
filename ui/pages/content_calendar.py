@@ -10,12 +10,25 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
 from core.validators import FOCUS_CATEGORIES, SCRIPT_FORMATS
+from services.job_queue_service import cancel_job, get_queue_summary, list_pipeline_jobs
 from services.orchestrator_service import (
     create_weekly_plan_slot,
     queue_weekly_plan_for_approval,
     run_automated_production_for_idea,
 )
 from services.project_service import update_schedule_date
+from services.publishing_scheduler_service import (
+    CADENCE_TYPES,
+    UPLOAD_MODES,
+    WEEKDAY_CODES,
+    cancel_scheduled_publish,
+    create_schedule_rule,
+    delete_schedule_rule,
+    list_schedule_rules,
+    list_scheduled_publishes,
+    project_upcoming_slots,
+    toggle_schedule_rule,
+)
 from services.scheduler_service import (
     get_scheduler_status,
     run_job_immediately,
@@ -23,6 +36,7 @@ from services.scheduler_service import (
     stop_scheduler,
 )
 from ui.layout import render_page_header, render_project_selector, render_table
+from worker.runner import run_worker_tick
 
 
 def render(config: AppConfig) -> None:
@@ -34,8 +48,14 @@ def render(config: AppConfig) -> None:
         status_kind="ok",
     )
 
-    tab_cal, tab_weekly, tab_sched = st.tabs(
-        ["🗓️ Target Schedule", "📋 Weekly Content Planning", "⏱️ APScheduler Jobs"]
+    tab_cal, tab_rules, tab_weekly, tab_pubq, tab_sched = st.tabs(
+        [
+            "🗓️ Target Schedule",
+            "🔁 Custom Cadence Rules",
+            "📋 Weekly Content Planning",
+            "🚀 Scheduled Publish Queue",
+            "⏱️ Worker & Job Queue",
+        ]
     )
 
     with tab_cal:
@@ -87,6 +107,98 @@ def render(config: AppConfig) -> None:
                         st.rerun()
                     else:
                         st.warning(msg)
+
+    with tab_rules:
+        st.caption(
+            "Define fully customizable publishing frequencies, format mixes, timezones, and release modes."
+        )
+        with st.form("create_cadence_rule_form", clear_on_submit=True):
+            r1, r2, r3 = st.columns(3)
+            with r1:
+                rule_name = st.text_input("Rule Name *", placeholder="e.g., Mon/Thu Tech & Daily Shorts")
+            with r2:
+                cadence_type = st.selectbox("Cadence Type", options=list(CADENCE_TYPES))
+            with r3:
+                pub_time = st.text_input("Publish Time (HH:MM 24h)", value="18:30")
+
+            r4, r5, r6 = st.columns(3)
+            with r4:
+                days_sel = st.multiselect("Days of Week (for weekly)", options=list(WEEKDAY_CODES), default=["mon", "thu"])
+            with r5:
+                interval_days = st.number_input("Interval Days (for custom_interval)", min_value=1, max_value=30, value=3)
+            with r6:
+                tz_name = st.text_input("Timezone", value=config.default_timezone)
+
+            r7, r8, r9 = st.columns(3)
+            with r7:
+                shorts_w = st.number_input("Shorts per Cycle", min_value=0, max_value=14, value=2)
+                long_w = st.number_input("Long-form per Cycle", min_value=0, max_value=7, value=1)
+            with r8:
+                cats_sel = st.multiselect("Categories", options=list(FOCUS_CATEGORIES), default=["AI", "Technology"])
+                lead_days = st.number_input("Lead Time (days)", min_value=0, max_value=30, value=3)
+            with r9:
+                def_priv = st.selectbox("Default Privacy", options=["private", "unlisted", "public"], index=0)
+                up_mode = st.selectbox("Upload Mode", options=list(UPLOAD_MODES), index=0)
+
+            if st.form_submit_button("Create Schedule Rule", type="primary"):
+                try:
+                    rid = create_schedule_rule(
+                        db_path=config.db_path,
+                        name=rule_name,
+                        cadence_type=cadence_type,
+                        days_of_week=days_sel,
+                        interval_days=int(interval_days),
+                        publish_time_local=pub_time,
+                        timezone_name=tz_name,
+                        format_mix={"Shorts (30-60s)": int(shorts_w), "Long-form (5-10m)": int(long_w)},
+                        categories=cats_sel or ["AI"],
+                        default_privacy=def_priv,
+                        upload_mode=up_mode,
+                        lead_time_days=int(lead_days),
+                    )
+                    st.success(f"Created schedule rule #{rid}.")
+                    st.rerun()
+                except StudioError as exc:
+                    st.error(str(exc))
+
+        rules = list_schedule_rules(config.db_path)
+        if rules:
+            for rule in rules:
+                with st.container(border=True):
+                    rc1, rc2, rc3 = st.columns([3, 1, 1])
+                    with rc1:
+                        st.markdown(f"**#{rule['id']} — {rule['name']}** (`{'Active' if rule['is_active'] else 'Paused'}`)")
+                        st.caption(
+                            f"Cadence: `{rule['cadence_type']}` | Time: `{rule['publish_time_local']} {rule['timezone']}` | "
+                            f"Format Mix: `{rule['format_mix']}` | Mode: `{rule['upload_mode']}`"
+                        )
+                    with rc2:
+                        lbl = "Pause" if rule["is_active"] else "Resume"
+                        if st.button(lbl, key=f"rule_tog_{rule['id']}"):
+                            toggle_schedule_rule(config.db_path, rule["id"], not rule["is_active"])
+                            st.rerun()
+                    with rc3:
+                        if st.button("Delete", key=f"rule_del_{rule['id']}"):
+                            delete_schedule_rule(config.db_path, rule["id"])
+                            st.rerun()
+
+            st.subheader("Projected Open Publishing Slots (Next 14 Days)")
+            slots = project_upcoming_slots(config.db_path, horizon_days=14)
+            render_table(
+                [
+                    {
+                        "Rule": s["rule_name"],
+                        "Local Time": s["local_time"],
+                        "UTC Publish": s["target_publish_at_utc"],
+                        "Format": s["target_format"],
+                        "Category": s["category"],
+                    }
+                    for s in slots[:20]
+                ],
+                empty_message="No open slots projected.",
+            )
+        else:
+            st.info("No custom cadence rules configured yet.")
 
     with tab_weekly:
         st.caption(
@@ -156,9 +268,74 @@ def render(config: AppConfig) -> None:
                                 except StudioError as exc:
                                     st.error(str(exc))
 
+    with tab_pubq:
+        st.subheader("Post-Approval Scheduled Publishing Queue")
+        st.caption("Only videos with an active approved Publishing Approval enter this release queue.")
+        pub_q = list_scheduled_publishes(config.db_path, limit=30)
+        render_table(
+            [
+                {
+                    "ID": q["id"],
+                    "Project": f"#{q['idea_id']} {q['project_title']}",
+                    "Target (UTC)": q["target_publish_at_utc"],
+                    "Mode": q["upload_mode"],
+                    "Privacy": q["approved_privacy"],
+                    "Status": q["status"],
+                    "Retries": q["retry_count"],
+                    "Error": q["last_error"][:80] if q["last_error"] else "—",
+                }
+                for q in pub_q
+            ],
+            empty_message="No scheduled publishes queued yet. Schedule one in Approval Center or YouTube Publishing.",
+        )
+        sched_items = [q for q in pub_q if q["status"] == "scheduled"]
+        if sched_items:
+            cancel_pick = st.selectbox(
+                "Cancel Scheduled Release",
+                options=[f"#{q['id']} — {q['project_title']} ({q['target_publish_at_utc']})" for q in sched_items],
+                key="pubq_cancel_pick",
+            )
+            if st.button("Cancel Selected Release", key="pubq_cancel_btn"):
+                qid = int(cancel_pick.split(" ", 1)[0].lstrip("#"))
+                if cancel_scheduled_publish(config.db_path, qid):
+                    st.success(f"Cancelled scheduled publish #{qid}.")
+                    st.rerun()
+
     with tab_sched:
+        hb = db.get_preference(config.db_path, "worker_last_heartbeat_utc", "Never")
+        q_sum = get_queue_summary(config.db_path)
+        w1, w2, w3, w4 = st.columns(4)
+        w1.metric("Worker Heartbeat (UTC)", hb)
+        w2.metric("Queued Jobs", q_sum.get("queued", 0))
+        w3.metric("Running Jobs", q_sum.get("running", 0))
+        w4.metric("Dead-Letter Jobs", q_sum.get("dead_letter", 0))
+
+        if st.button("Run Worker Tick Now (Enqueue & Process)", type="primary", key="run_worker_tick_btn"):
+            res_tick = run_worker_tick(config, "ui-manual-worker")
+            st.success(f"Worker tick complete: {res_tick}")
+            st.rerun()
+
+        st.markdown("**Durable Pipeline Job Queue**")
+        jobs_list = list_pipeline_jobs(config.db_path, limit=25)
+        render_table(
+            [
+                {
+                    "ID": j["id"],
+                    "Type": j["job_type"],
+                    "Idea": j["idea_id"] or "—",
+                    "Status": j["status"],
+                    "Attempt": f"{j['attempt']}/{j['max_attempts']}",
+                    "Worker": j["locked_by"] or "—",
+                    "Error": j["last_error"][:60] if j["last_error"] else "—",
+                }
+                for j in jobs_list
+            ],
+            empty_message="No background jobs enqueued yet.",
+        )
+
+        st.divider()
         sched_status = get_scheduler_status(config)
-        st.metric("APScheduler Status", "Running" if sched_status["running"] else "Stopped")
+        st.metric("In-Process APScheduler Status", "Running" if sched_status["running"] else "Stopped")
 
         sc1, sc2 = st.columns(2)
         with sc1:

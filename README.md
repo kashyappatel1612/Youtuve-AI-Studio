@@ -76,3 +76,66 @@ A lightweight, modular Python + Streamlit dashboard for AI-assisted YouTube topi
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+## Test Render & Multi-Backend Configuration
+
+Set `RENDER_BACKEND` in `.env` (default `auto`):
+
+- `auto`: Tries backends in order: `ffmpeg` → `imageio` → `wsl` → `pyav` → `opencv`
+- `ffmpeg`: Native `FFMPEG_PATH` / `PATH` `ffmpeg.exe`
+- `imageio`: `imageio-ffmpeg` bundled binary (optional package)
+- `wsl`: WSL2 `ffmpeg` (`wsl ffmpeg ...` with automatic `/mnt/<drive>/...` path conversion)
+- `pyav`: In-process `av` (`PyAV`) video + audio muxing (optional package)
+- `opencv`: `cv2.VideoWriter` silent MP4 renderer (optional package; audio muxing requires another backend)
+
+Verify the selected backend with the 3-second Test Render CLI:
+
+```powershell
+.\.venv\Scripts\python.exe -m services.video_production_service --status
+.\.venv\Scripts\python.exe -m services.video_production_service --test-render
+```
+
+Or click **Run Test Render (3s Sample)** on the **Video Production** or **Settings** page in Streamlit.
+
+## Windows blocked ffmpeg (WinError 4551)
+
+If you see `[WinError 4551] An Application Control policy has blocked this file` or `was blocked by your organization's Device Guard policy` when running `ffmpeg.exe`:
+
+1. **Check Windows Smart App Control**:
+   - Open **Windows Security → App & browser control → Smart App Control settings**. If Smart App Control is enabled in Enforcement mode on Windows 11, unsigned binaries like `C:\ffmpeg\bin\ffmpeg.exe` may be blocked.
+2. **Check Windows S Mode**:
+   - Open **Settings → System → About** and verify your Windows edition is not locked to **S mode**, which restricts non-Microsoft Store `.exe` binaries.
+3. **Managed-PC IT Allowlist Request**:
+   - On a work/school or MDM-managed PC (Windows Defender Application Control / WDAC / AppLocker), do not attempt to alter policies or rename binaries. Ask your IT administrator to allowlist `C:\ffmpeg\bin\ffmpeg.exe` (or deploy a signed organization-approved FFmpeg build).
+4. **Try `imageio-ffmpeg` (if permitted by policy)**:
+   - Install the optional package inside `.venv`: `.\.venv\Scripts\python.exe -m pip install imageio-ffmpeg`
+   - Run Test Render with `RENDER_BACKEND=auto` (or `RENDER_BACKEND=imageio`). Note that strict WDAC policies may also block downloaded third-party binaries.
+5. **Use WSL2 `ffmpeg`**:
+   - If WSL2 is enabled on your PC, install FFmpeg inside Ubuntu/WSL (`sudo apt update && sudo apt install -y ffmpeg`).
+   - Set `RENDER_BACKEND=wsl` (or leave `auto`); YouTube AI Studio invokes `wsl ffmpeg` and translates Windows paths (`C:\...`) to `/mnt/c/...` automatically.
+6. **Use Export Package + Google Colab / Unrestricted Machine**:
+   - When no local backend can execute, YouTube AI Studio does not crash: it creates a self-contained export package folder in `content/drafts/idea_<id>/` containing the voiceover `.mp3`, `.srt` subtitles, scene `.png` files, `manifest.json`, `render.bat` (for an unrestricted Windows PC), `render.sh` (for Linux/macOS/WSL2), and `render_colab.py` (for Google Colab).
+   - Upload `content/drafts/idea_<id>/` to Google Colab or copy it to an unrestricted machine and run `python render_colab.py`, `bash render.sh`, or `render.bat` to produce the `.mp4`.
+
+## Auto Visuals Pipeline Setup (`VISUAL_MODE`)
+
+Automatically turn Voiceover MP3 + SRT + Script into an assembled `content/drafts/idea_<id>/final.mp4` with Ken Burns motion, burned-in SRT subtitles, and optional intro/outro:
+
+1. **Configure `.env` options**:
+   - `VISUAL_MODE=hybrid` (`ai_image | stock | hybrid | manual`):
+     - `ai_image`: Generates 16:9 images via `GEMINI_API_KEY` + `GEMINI_IMAGE_MODEL` (`imagen-3.0-generate-002`).
+     - `stock`: Searches **Pexels** (`PEXELS_API_KEY`) and **Pixabay** (`PIXABAY_API_KEY`) for stock video clips and photos.
+     - `hybrid`: Tries stock clips/photos first, falls back to AI images (and styled Studio scene cards if API keys are missing).
+     - `manual`: Keeps the manual asset upload workflow without auto-generating visuals.
+   - `VISUAL_STYLE`: Consistent aesthetic prompt applied across every scene (default: `clean modern editorial illustration, dramatic studio lighting, crisp depth`).
+   - `INTRO_CLIP_PATH` / `OUTRO_CLIP_PATH`: Optional paths to `.png` or `.mp4` intro/outro clips.
+2. **How it works**:
+   - Splits SRT/script into **4–8 second** timed scenes and saves `content/drafts/idea_<id>/scenes.json`.
+   - Calls Gemini for `visual_prompt`, 2–3 `stock_keywords`, and `mood`, running copyright & real-person safety screening before generation.
+   - Caches downloaded/generated visuals in `content/drafts/idea_<id>/assets/` (never regenerates existing assets unless forced or regenerated per-scene in the **Video Production** storyboard UI).
+   - Assembles `content/drafts/idea_<id>/final.mp4` via the active backend (`pyav`, `imageio`, `wsl`, `ffmpeg`, `opencv`) or falls back safely to the Export Package if all backends are blocked, and flags the video in **Approval Center** before upload.
+3. **CLI usage**:
+   ```powershell
+   .\.venv\Scripts\python.exe -m services.auto_visuals_service --idea-id 1 --assemble
+   .\.venv\Scripts\python.exe -m services.auto_visuals_service --idea-id 1 --regenerate-scene 2
+   ```

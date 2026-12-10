@@ -34,8 +34,11 @@ def render(config: AppConfig) -> None:
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Video Ideas (SQLite)", len(projects))
     m2.metric("Pending Approvals", pending_approvals)
-    m3.metric("Video Engine (FFmpeg)", ffmpeg_status.status_label)
+    m3.metric("Video Engine", ffmpeg_status.status_label)
     m4.metric("YouTube OAuth", "Connected" if yt_auth["authenticated"] else "Not Connected")
+
+    if not ffmpeg_status.available and ffmpeg_status.probe_summary and ffmpeg_status.probe_summary.policy_blocked:
+        st.warning(f"**Video Rendering Status:** {ffmpeg_status.details}")
 
     # Notifications panel
     unread_notifs = db.list_notifications(config.db_path, unread_only=True, limit=10)

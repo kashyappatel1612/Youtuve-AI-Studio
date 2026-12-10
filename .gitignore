@@ -4,14 +4,25 @@ venv/
 
 # Environment variables, credentials & OAuth tokens
 .env
+.env.*
+!.env.example
 *.env.local
 credentials/*
+credentials/*.json
+credentials/*token*
 !credentials/.gitkeep
 !credentials/README.md
+client_secret*.json
 client_secrets*.json
-token*.json
+*token*.json
+*.dpapi
 
 # Local runtime data, media outputs & logs
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite3
 data/*.db
 data/*.db-journal
 data/*.db-wal

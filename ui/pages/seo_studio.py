@@ -19,6 +19,8 @@ from services.seo_service import (
     save_seo_package,
     validate_seo_quality,
 )
+from services.quality_audit_service import run_quality_audit
+from services.shorts_optimizer_service import is_shorts_project, optimize_shorts_project
 from services.thumbnail_service import load_brand_profile
 from ui.layout import render_page_header, render_project_selector, render_table
 
@@ -245,12 +247,18 @@ def render(config: AppConfig) -> None:
             disabled=not can_submit_final,
             key=f"submit_final_{project['id']}",
         ):
-            move_project_stage(
+            ok_fp, msg_fp = move_project_stage(
                 config.db_path,
                 project["id"],
                 "Final Preview",
                 config.ffmpeg_enabled,
             )
+            if not ok_fp:
+                st.error(msg_fp)
+                return
+            run_quality_audit(config, project["id"], save_to_db=True)
+            if is_shorts_project(project):
+                optimize_shorts_project(config, project["id"], allow_ai=False, save_to_db=True)
             ok, msg = move_project_stage(
                 config.db_path,
                 project["id"],

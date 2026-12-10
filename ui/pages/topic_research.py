@@ -12,6 +12,7 @@ from services.ai_providers import SUPPORTED_PROVIDERS, get_ai_provider
 from services.project_service import (
     create_topic_project,
     move_project_stage,
+    submit_for_approval,
     update_topic_research_details,
 )
 from services.research_agent import (
@@ -20,6 +21,7 @@ from services.research_agent import (
     run_topic_research,
     save_researched_topic,
 )
+from services.topic_discovery_agent import discover_and_queue_topics
 from ui.layout import render_page_header, render_table
 
 
@@ -74,7 +76,7 @@ def _render_candidate_card(config: AppConfig, idx: int, cand: ResearchedTopicCan
             ok, msg, idea_id = save_researched_topic(config.db_path, cand)
             if ok:
                 st.session_state["selected_project_id"] = idea_id
-                st.success(msg)
+                st.session_state["flash_message"] = ("success", msg)
                 st.rerun()
             else:
                 st.error(msg)
@@ -186,6 +188,34 @@ def render(config: AppConfig) -> None:
             for idx, cand in enumerate(last_result.candidates):
                 _render_candidate_card(config, idx, cand)
 
+        with st.expander("⚡ Auto-Discover & Queue Topics for Approval (Hybrid Mode)", expanded=False):
+            st.caption("Automatically discovers non-duplicate topics and sends them to Gate 1 (Topic Approval).")
+            ad1, ad2, ad3 = st.columns(3)
+            with ad1:
+                ad_cat = st.selectbox("Category", options=list(FOCUS_CATEGORIES), key="ad_cat")
+            with ad2:
+                ad_fmt = st.selectbox("Target Format", options=["Shorts (30-60s)", "Long-form (5-10m)"], index=1, key="ad_fmt")
+            with ad3:
+                ad_cnt = st.number_input("Topics to Queue", min_value=1, max_value=5, value=2, step=1, key="ad_cnt")
+            ad_seed = st.text_input("Optional Seed Keyword", value=default_niche, key="ad_seed")
+            if st.button("Discover & Queue for Topic Approval", key="ad_run_btn"):
+                with st.spinner("Discovering non-duplicate topics..."):
+                    try:
+                        created_ids = discover_and_queue_topics(
+                            config=config,
+                            seed_queries=[ad_seed] if ad_seed.strip() else None,
+                            category=ad_cat,
+                            target_format=ad_fmt,
+                            max_topics=int(ad_cnt),
+                        )
+                        if created_ids:
+                            st.success(f"Queued {len(created_ids)} topic(s) for Topic Approval: {created_ids}")
+                            st.rerun()
+                        else:
+                            st.info("No new non-duplicate topics found for that query.")
+                    except StudioError as exc:
+                        st.error(str(exc))
+
     with tab_manual:
         st.subheader("Add Topic Manually")
         with st.form("create_topic_form", clear_on_submit=True):
@@ -219,17 +249,17 @@ def render(config: AppConfig) -> None:
                 )
                 if ok:
                     st.session_state["selected_project_id"] = project_id
-                    st.success(msg)
+                    st.session_state["flash_message"] = ("success", msg)
                     st.rerun()
                 else:
                     st.warning(msg)
 
     st.divider()
     st.subheader("Saved Topics in Research Stage (Edit & Submit for Approval)")
-    research_projects = db.list_video_ideas(config.db_path, stage_filter="Research")
+    all_projects = db.list_video_ideas(config.db_path)
+    research_projects = [p for p in all_projects if p["current_stage"] == "Research"]
     if not research_projects:
         st.info("No projects currently in **Topic Research**. Run the AI Research Agent or add a topic above.")
-        return
 
     for proj in research_projects:
         score_text = (
@@ -246,15 +276,19 @@ def render(config: AppConfig) -> None:
                     f"Audience: {proj['target_audience'] or 'Unset'} | Status: {proj['stage_status']}"
                 )
             with c_action:
-                if st.button("Send to Topic Approval", key=f"send_topic_approval_{proj['id']}"):
-                    ok, msg = move_project_stage(
+                if st.button("Submit for Topic Approval", type="primary", key=f"send_topic_approval_{proj['id']}"):
+                    ok, msg = submit_for_approval(
                         config.db_path,
                         proj["id"],
                         "Topic Approval",
                         config.ffmpeg_enabled,
                     )
                     if ok:
-                        st.success(msg)
+                        st.session_state["selected_project_id"] = proj["id"]
+                        st.session_state["flash_message"] = (
+                            "success",
+                            f"Project #{proj['id']} ('{proj['title']}') submitted for Topic Approval. Review it in Approval Center.",
+                        )
                         st.rerun()
                     else:
                         st.error(msg)
@@ -335,7 +369,7 @@ def render(config: AppConfig) -> None:
                             originality_score=e_orig,
                         )
                         if ok_upd:
-                            st.success(msg_upd)
+                            st.session_state["flash_message"] = ("success", msg_upd)
                             st.rerun()
                         else:
                             st.warning(msg_upd)
@@ -354,3 +388,49 @@ def render(config: AppConfig) -> None:
                             for r in refs
                         ]
                     )
+
+    # Surface existing projects in later stages that still need Topic Approval.
+    unapproved_other: list[tuple[dict[str, object], str]] = []
+    for proj in all_projects:
+        if proj["current_stage"] == "Research":
+            continue
+        topic_ok, latest_topic = db.has_stage_approval(config.db_path, proj["id"], ("Topic Approval",))
+        if not topic_ok:
+            latest_dec = latest_topic["decision"] if latest_topic else "Not Submitted"
+            unapproved_other.append((proj, latest_dec))
+
+    if unapproved_other:
+        st.divider()
+        st.subheader("Existing Projects Needing Topic Approval")
+        for proj, latest_dec in unapproved_other:
+            with st.container(border=True):
+                c1, c2 = st.columns([3, 1])
+                with c1:
+                    st.markdown(f"**#{proj['id']} — {proj['title']}**")
+                    st.caption(
+                        f"Current Stage: `{proj['current_stage']}` (`{proj['stage_status']}`) | "
+                        f"Topic Approval Status: `{latest_dec}`"
+                    )
+                with c2:
+                    if latest_dec == "Pending" or proj["current_stage"] == "Topic Approval":
+                        if st.button("Open Approval Center", key=f"tr_open_ac_{proj['id']}"):
+                            st.session_state["selected_project_id"] = proj["id"]
+                            st.session_state["pending_nav_page"] = "Approval Center"
+                            st.rerun()
+                    else:
+                        if st.button("Submit for Topic Approval", type="primary", key=f"send_topic_approval_{proj['id']}"):
+                            ok, msg = submit_for_approval(
+                                config.db_path,
+                                proj["id"],
+                                "Topic Approval",
+                                config.ffmpeg_enabled,
+                            )
+                            if ok:
+                                st.session_state["selected_project_id"] = proj["id"]
+                                st.session_state["flash_message"] = (
+                                    "success",
+                                    f"Project #{proj['id']} ('{proj['title']}') submitted for Topic Approval. Review it in Approval Center.",
+                                )
+                                st.rerun()
+                            else:
+                                st.error(msg)

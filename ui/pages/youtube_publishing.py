@@ -18,6 +18,7 @@ from services.youtube_data_service import (
     list_existing_channel_videos,
     upload_approved_video,
 )
+from services.project_service import request_public_publishing_approval
 from ui.layout import render_page_header, render_project_selector, render_table
 
 
@@ -88,10 +89,17 @@ def render(config: AppConfig) -> None:
             except StudioError as exc:
                 st.error(str(exc))
 
+    if auth_status["authenticated"] and "yt_channel_info" not in st.session_state:
+        st.caption("OAuth token is ready. Click **Fetch Channel & Videos (Read-Only)** above to load live channel stats.")
+
     channel_info = st.session_state.get("yt_channel_info")
     if channel_info:
         with st.container(border=True):
-            st.markdown(f"**Authenticated Channel:** {channel_info['title']} (`{channel_info['channel_id']}`)")
+            handle_suffix = f" ({channel_info['custom_url']})" if channel_info.get("custom_url") else ""
+            st.markdown(
+                f"**Authenticated Channel:** {channel_info['title']}{handle_suffix} "
+                f"| **Channel ID:** `{channel_info['channel_id']}`"
+            )
             m1, m2, m3 = st.columns(3)
             m1.metric("Subscribers", channel_info["subscriber_count"])
             m2.metric("Channel Videos", channel_info["video_count"])
@@ -145,6 +153,12 @@ def render(config: AppConfig) -> None:
         else:
             st.warning("Upload is blocked until this specific video has an Approved **Final Approval** record.")
 
+        aud_txt = "Made for Kids" if project.get("made_for_kids") else "General Audience (Not Made for Kids)"
+        st.caption(
+            f"**Selected Title:** {project.get('seo_title') or project['title']} | "
+            f"**Hashtags:** `{project.get('seo_hashtags') or 'None'}` | **Audience:** `{aud_txt}`"
+        )
+
         u1, u2 = st.columns(2)
         with u1:
             priv_opts = ["private", "unlisted", "public"]
@@ -168,8 +182,8 @@ def render(config: AppConfig) -> None:
             )
         with u2:
             upload_thumb = st.checkbox(
-                "Upload selected custom thumbnail via thumbnails.set",
-                value=thumb_exists,
+                "Upload selected custom thumbnail via thumbnails.set (requires YouTube Intermediate Features / phone verification)",
+                value=False if not thumb_exists else True,
                 disabled=not thumb_exists,
                 key=f"yt_set_thumb_{project['id']}",
             )
@@ -192,6 +206,27 @@ def render(config: AppConfig) -> None:
                 "I tested this video via private/unlisted first and explicitly confirm public visibility.",
                 key=f"yt_pub_confirm_{project['id']}",
             )
+            approved_privacy = str(
+                ((approval_info or {}).get("approved_snapshot") or {}).get("intended_privacy") or "private"
+            )
+            if has_approval and approved_privacy in {"private", "unlisted"}:
+                st.warning(
+                    f"This project was approved as `{approved_privacy}`. Public visibility needs a new Publishing Approval."
+                )
+                if st.button(
+                    "Request Fresh Public Publishing Approval",
+                    key=f"yt_request_public_approval_{project['id']}",
+                ):
+                    ok, msg = request_public_publishing_approval(
+                        config.db_path, project["id"], config.ffmpeg_enabled
+                    )
+                    if ok:
+                        st.session_state["selected_project_id"] = project["id"]
+                        st.session_state["pending_nav_page"] = "Approval Center"
+                        st.session_state["flash_message"] = ("success", msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
 
         can_upload = bool(auth_status["authenticated"] and has_approval and video_exists)
         if st.button(
@@ -213,13 +248,25 @@ def render(config: AppConfig) -> None:
                         allow_public_override=allow_public,
                         progress_callback=lambda frac: prog.progress(frac),
                     )
-                    st.success(
-                        f"Uploaded video `{res['video_id']}` ({res['privacy_status']}). "
-                        f"Thumbnail uploaded: {res['thumbnail_uploaded']}."
-                    )
+                    st.session_state["yt_last_upload_result"] = res
                     st.rerun()
                 except StudioError as exc:
                     st.error(str(exc))
+
+        last_upload = st.session_state.get("yt_last_upload_result")
+        if last_upload:
+            st.success(
+                f"Uploaded video `{last_upload['video_id']}` ({last_upload['privacy_status']}) — "
+                f"Thumbnail uploaded: `{last_upload['thumbnail_uploaded']}` | URL: {last_upload['url']}"
+            )
+            if last_upload.get("thumbnail_error"):
+                st.warning(
+                    f"Video uploaded successfully, but custom thumbnail upload returned an error: "
+                    f"{last_upload['thumbnail_error']}\n\n"
+                    "To enable custom thumbnails (`thumbnails.set`), verify your channel's **Intermediate Features** "
+                    "(phone number verification) in **YouTube Studio → Settings → Channel → Feature eligibility** "
+                    "(https://www.youtube.com/verify)."
+                )
 
     st.divider()
     st.subheader("3. Publishing History (SQLite)")

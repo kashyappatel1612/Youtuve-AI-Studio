@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from core import database as db
 from core.exceptions import StudioError
@@ -18,7 +22,9 @@ from core.validators import (
 )
 from core.workflow import (
     APPROVAL_GATES,
+    get_active_approval_gates,
     get_next_stage,
+    get_stage_index,
     normalize_stage_name,
     validate_stage_transition,
 )
@@ -151,15 +157,90 @@ def update_schedule_date(
         return False, str(exc)
 
 
+def compute_file_sha256(file_path: Path | None) -> str:
+    """Return SHA-256 hex digest for an existing file, or empty string."""
+    if not file_path or not file_path.exists() or not file_path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_approval_snapshot(project: dict[str, Any]) -> dict[str, Any]:
+    """Capture immutable artifact and metadata snapshot at Publishing Approval."""
+    video_path_str = (project.get("video_output_path") or "").strip()
+    video_sha = compute_file_sha256(Path(video_path_str)) if video_path_str else ""
+    sel_thumb = project.get("selected_thumbnail") or {}
+    return {
+        "script_id": project.get("script_id"),
+        "script_version": project.get("script_version", 0),
+        "video_output_path": video_path_str,
+        "video_sha256": video_sha,
+        "selected_thumbnail_id": sel_thumb.get("id"),
+        "seo_title": (project.get("seo_title") or project.get("title") or "").strip(),
+        "seo_description": (project.get("seo_description") or "").strip(),
+        "seo_tags": (project.get("seo_tags") or "").strip(),
+        "intended_privacy": project.get("intended_privacy", "private"),
+        "target_publish_at_utc": project.get("target_publish_at_utc") or "",
+    }
+
+
+def invalidate_downstream_approvals(
+    db_path: Path,
+    idea_id: int,
+    from_stage: str,
+    reason: str,
+) -> None:
+    """Invalidate downstream approvals and preview flags when upstream artifacts change."""
+    norm = normalize_stage_name(from_stage)
+    idx = get_stage_index(norm)
+    gates_to_supersede: list[str] = []
+    for gate in ("Topic Approval", "Script Approval", "Publishing Approval"):
+        if get_stage_index(gate) >= idx:
+            gates_to_supersede.append(gate)
+    if "Publishing Approval" in gates_to_supersede:
+        gates_to_supersede.append("Final Approval")
+
+    if gates_to_supersede:
+        db.supersede_approval_requests(db_path, idea_id, tuple(gates_to_supersede), reason=reason)
+
+    if idx <= get_stage_index("Video Rendering"):
+        project = db.get_video_idea(db_path, idea_id)
+        if project and project.get("video_id"):
+            db.upsert_generated_video_notes(
+                db_path=db_path,
+                idea_id=idea_id,
+                production_notes=project.get("video_notes", ""),
+                aspect_ratio=project.get("video_aspect_ratio", "16:9"),
+                resolution=project.get("video_resolution", "1280x720"),
+                transition_style=project.get("video_transition", "fade"),
+                background_music_path=project.get("video_music_path", ""),
+                music_volume=float(project.get("video_music_volume", 0.15)),
+                subtitle_path=project.get("video_subtitle_path", ""),
+                preview_approved=False,
+            )
+
+    if idx <= get_stage_index("SEO"):
+        db.update_video_idea_fields(db_path, idea_id, metadata_preview_approved=0)
+
+
 def save_script(
     db_path: Path,
     idea_id: int,
     content: str,
     title: str = "",
     format_type: str = "Long-form (5-10m)",
+    create_new_version: bool = False,
 ) -> tuple[bool, str]:
-    """Validate and save a Script record for a VideoIdea."""
+    """Validate and save a Script record for a VideoIdea, invalidating downstream approvals."""
     try:
+        existing = db.get_video_idea(db_path, idea_id)
+        script_already_approved, _ = db.has_stage_approval(db_path, idea_id, ("Script Approval",))
+        should_version = create_new_version or script_already_approved or bool(
+            existing and existing.get("script_status") in {"Generated (Editable)", "Approved"}
+        )
         cleaned = validate_script_input(content=content, title=title, format_type=format_type)
         duration_target = "45 seconds (30-60s)" if cleaned["format_type"] == "Shorts (30-60s)" else "6-8 minutes (5-10m)"
         db.upsert_script(
@@ -171,6 +252,10 @@ def save_script(
             format_type=str(cleaned["format_type"]),
             duration_target=duration_target,
             status="Edited",
+            create_new_version=should_version,
+        )
+        invalidate_downstream_approvals(
+            db_path, idea_id, "Script Approval", "Script content edited"
         )
         db.log_activity(
             db_path=db_path,
@@ -287,12 +372,117 @@ def save_seo_info(
         return False, str(exc)
 
 
+def _is_script_approval_required(db_path: Path, override: bool | None = None) -> bool:
+    if override is not None:
+        return override
+    pref = db.get_preference(db_path, "hybrid_require_script_approval", "true").strip().lower()
+    return pref not in {"0", "false", "no", "off"}
+
+
+def _check_transition_prerequisites(
+    db_path: Path,
+    project: dict[str, Any],
+    target_norm: str,
+    ffmpeg_enabled: bool = False,
+    require_script_approval: bool | None = None,
+) -> tuple[bool, str]:
+    """Enforce mandatory human approval gates and required production artifacts."""
+    idea_id = int(project["id"])
+    target_idx = get_stage_index(target_norm)
+    script_gate_required = _is_script_approval_required(db_path, require_script_approval)
+
+    required_gates: list[tuple[str, tuple[str, ...]]] = [
+        ("Topic Approval", ("Topic Approval",)),
+    ]
+    if script_gate_required:
+        required_gates.append(("Script Approval", ("Script Approval",)))
+    required_gates.append(("Publishing Approval", ("Publishing Approval", "Final Approval")))
+
+    for gate_name, gate_aliases in required_gates:
+        gate_idx = get_stage_index(gate_name)
+        if target_idx > gate_idx:
+            approved, latest = db.has_stage_approval(db_path, idea_id, gate_aliases)
+            if not approved:
+                if latest and latest.get("decision") in {"Rejected", "Changes Requested"}:
+                    return (
+                        False,
+                        f"Cannot advance to '{target_norm}': '{gate_name}' is marked "
+                        f"'{latest['decision']}'. Approve it in Approval Center first.",
+                    )
+                return (
+                    False,
+                    f"Cannot advance to '{target_norm}': '{gate_name}' has not been approved yet. "
+                    "Submit and approve it in Approval Center first.",
+                )
+
+    if target_norm == "Visuals":
+        audio_str = (project.get("voiceover_audio_path") or "").strip()
+        srt_str = (project.get("voiceover_subtitle_path") or "").strip()
+        audio_path = Path(audio_str) if audio_str else None
+        srt_path = Path(srt_str) if srt_str else None
+        if not audio_path or not audio_path.exists() or audio_path.stat().st_size == 0:
+            return (
+                False,
+                "Cannot advance to Visuals: MP3 voiceover file is missing or not linked. "
+                "Generate MP3 + SRT voiceover first.",
+            )
+        if not srt_path or not srt_path.exists() or srt_path.stat().st_size == 0:
+            return (
+                False,
+                "Cannot advance to Visuals: SRT subtitle file is missing or not linked. "
+                "Generate MP3 + SRT voiceover first.",
+            )
+
+    if target_norm in {"Final Preview", "Publishing Approval"} and get_stage_index(project["current_stage"]) < target_idx:
+        if not project.get("metadata_preview_approved"):
+            return (
+                False,
+                f"Cannot advance to '{target_norm}': Confirm SEO Metadata Preview first.",
+            )
+        if not project.get("thumbnails"):
+            return (
+                False,
+                f"Cannot advance to '{target_norm}': Generate at least one Thumbnail variation first.",
+            )
+        if ffmpeg_enabled:
+            out_str = (project.get("video_output_path") or "").strip()
+            out_path = Path(out_str) if out_str else None
+            if not out_path or not out_path.exists() or out_path.stat().st_size == 0:
+                return (
+                    False,
+                    f"Cannot advance to '{target_norm}': Final rendered MP4 is missing in content/drafts/.",
+                )
+
+    # Final Preview is the point at which all production artifacts are reviewed.
+    # Do not let the convenience transition in Approval Center turn into a way to
+    # skip the quality/compliance audit before asking for publishing sign-off.
+    if target_norm == "Publishing Approval":
+        report = db.get_latest_quality_report(db_path, idea_id)
+        if report is None:
+            return (
+                False,
+                "Cannot advance to 'Publishing Approval': run the Quality & Compliance Audit in Final Preview first.",
+            )
+        blockers = report.get("blocking_issues") or []
+        if report.get("overall_status") == "failed" or blockers:
+            detail = "; ".join(str(item) for item in blockers[:2])
+            suffix = f" Fix: {detail}" if detail else ""
+            return (
+                False,
+                "Cannot advance to 'Publishing Approval': the latest Quality & Compliance Audit has blocking issues."
+                + suffix,
+            )
+
+    return True, ""
+
+
 def move_project_stage(
     db_path: Path,
     idea_id: int,
     target_stage: str,
     ffmpeg_enabled: bool,
     new_status: str | None = None,
+    require_script_approval: bool | None = None,
 ) -> tuple[bool, str]:
     """Transition a VideoIdea to a target workflow stage if allowed by policy."""
     project = db.get_video_idea(db_path, idea_id)
@@ -300,7 +490,7 @@ def move_project_stage(
         return False, "Project not found."
 
     target_norm = normalize_stage_name(target_stage)
-    current_stage = project["current_stage"]
+    current_stage = normalize_stage_name(project["current_stage"])
     allowed, message = validate_stage_transition(current_stage, target_norm, ffmpeg_enabled)
     if not allowed:
         logger.warning(
@@ -309,6 +499,38 @@ def move_project_stage(
         )
         return False, message
 
+    prereq_ok, prereq_msg = _check_transition_prerequisites(
+        db_path,
+        project,
+        target_norm,
+        ffmpeg_enabled=ffmpeg_enabled,
+        require_script_approval=require_script_approval,
+    )
+    if not prereq_ok:
+        logger.warning(
+            "Blocked workflow transition (prerequisite)",
+            extra={
+                "context": {
+                    "idea_id": idea_id,
+                    "from": current_stage,
+                    "to": target_norm,
+                    "reason": prereq_msg,
+                }
+            },
+        )
+        return False, prereq_msg
+
+    cur_idx = get_stage_index(current_stage)
+    tgt_idx = get_stage_index(target_norm)
+    if tgt_idx < cur_idx:
+        invalidate_downstream_approvals(
+            db_path,
+            idea_id,
+            target_norm,
+            reason=f"Workflow rewound from {current_stage} to {target_norm}",
+        )
+
+    active_gates = get_active_approval_gates(_is_script_approval_required(db_path, require_script_approval))
     if new_status is None:
         if target_norm in APPROVAL_GATES:
             new_status = "Pending Approval"
@@ -318,6 +540,13 @@ def move_project_stage(
             new_status = "Ready"
         else:
             new_status = "In Progress"
+
+    if target_norm in active_gates or target_norm in APPROVAL_GATES:
+        if target_norm in APPROVAL_GATES:
+            db.create_pending_approval_request(db_path, idea_id, target_norm)
+
+    if current_stage == target_norm and project.get("stage_status") == new_status:
+        return True, f"Project is already at stage '{target_norm}' ({new_status})."
 
     db.update_video_idea_fields(
         db_path,
@@ -335,6 +564,61 @@ def move_project_stage(
     return True, message
 
 
+def submit_for_approval(
+    db_path: Path,
+    idea_id: int,
+    gate_stage: str = "Topic Approval",
+    ffmpeg_enabled: bool = False,
+) -> tuple[bool, str]:
+    """Submit a project to an approval gate and persist a Pending ApprovalRequest."""
+    norm_gate = normalize_stage_name(gate_stage)
+    if norm_gate not in APPROVAL_GATES:
+        return False, f"'{gate_stage}' is not a valid approval gate."
+    return move_project_stage(
+        db_path=db_path,
+        idea_id=idea_id,
+        target_stage=norm_gate,
+        ffmpeg_enabled=ffmpeg_enabled,
+        new_status="Pending Approval",
+    )
+
+
+def request_public_publishing_approval(
+    db_path: Path,
+    idea_id: int,
+    ffmpeg_enabled: bool,
+) -> tuple[bool, str]:
+    """Replace a private/unlisted publishing approval with a fresh public one.
+
+    This deliberately never publishes. It changes the requested privacy, supersedes
+    the prior approval snapshot, and sends the project back to the human gate.
+    """
+    project = db.get_video_idea(db_path, idea_id)
+    if not project:
+        return False, "Project not found."
+    if db.has_completed_youtube_upload(db_path, idea_id):
+        return False, "This project was already uploaded; changing privacy must be done in YouTube Studio."
+
+    db.update_video_idea_fields(db_path, idea_id, intended_privacy="public")
+    ok, message = move_project_stage(
+        db_path=db_path,
+        idea_id=idea_id,
+        target_stage="Publishing Approval",
+        ffmpeg_enabled=ffmpeg_enabled,
+        new_status="Pending Approval",
+    )
+    if ok:
+        db.log_activity(
+            db_path=db_path,
+            idea_id=idea_id,
+            stage="Publishing Approval",
+            action="Public Visibility Reapproval Requested",
+            details="Prior Publishing Approval superseded; public upload requires a fresh human approval.",
+        )
+        return True, "Public visibility requested. A fresh Publishing Approval is now required."
+    return False, message
+
+
 def save_approval_edits(
     db_path: Path,
     idea_id: int,
@@ -346,31 +630,57 @@ def save_approval_edits(
     seo_tags: str,
     intended_privacy: str,
     script_draft: str = "",
+    seo_hashtags: str | None = None,
+    made_for_kids: bool | None = None,
+    target_publish_at_utc: str | None = None,
 ) -> tuple[bool, str]:
-    """Allow editing video title, description, tags, privacy, and script directly before approval."""
+    """Allow editing title, description, tags, hashtags, audience, privacy, schedule & script before approval."""
     try:
         clean_title = validate_optional_text(title, "Title", max_length=150)
         clean_notes = validate_optional_text(notes, "Notes", max_length=4000)
         seo_cleaned = validate_seo_metadata(seo_title, seo_description, seo_tags)
         privacy = intended_privacy if intended_privacy in {"private", "unlisted", "public"} else "private"
-        updates: dict[str, str] = {
+        updates: dict[str, Any] = {
             **seo_cleaned,
             "notes": clean_notes,
             "intended_privacy": privacy,
         }
         if clean_title:
             updates["title"] = clean_title
+        if seo_hashtags is not None:
+            updates["seo_hashtags"] = validate_optional_text(seo_hashtags, "Hashtags", max_length=300)
+        if made_for_kids is not None:
+            updates["made_for_kids"] = 1 if made_for_kids else 0
+        if target_publish_at_utc is not None:
+            cleaned_dt = validate_optional_text(target_publish_at_utc, "Target Publish Time", max_length=40)
+            if cleaned_dt:
+                parsed_dt = datetime.fromisoformat(cleaned_dt.replace("Z", "+00:00"))
+                if parsed_dt.tzinfo is None:
+                    parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                updates["target_publish_at_utc"] = parsed_dt.astimezone(timezone.utc)
+            else:
+                updates["target_publish_at_utc"] = None
         db.update_video_idea_fields(db_path, idea_id, **updates)
         if script_draft.strip():
-            sc = validate_script_input(script_draft, clean_title or seo_cleaned["seo_title"])
-            db.upsert_script(
-                db_path=db_path,
-                idea_id=idea_id,
-                title=str(sc["title"]),
-                content=str(sc["content"]),
-                word_count=int(sc["word_count"]),
-                status="Edited Before Approval",
-            )
+            existing = db.get_video_idea(db_path, idea_id)
+            if not existing or script_draft.strip() != (existing.get("script_draft") or "").strip():
+                sc = validate_script_input(script_draft, clean_title or seo_cleaned["seo_title"])
+                db.upsert_script(
+                    db_path=db_path,
+                    idea_id=idea_id,
+                    title=str(sc["title"]),
+                    content=str(sc["content"]),
+                    word_count=int(sc["word_count"]),
+                    status="Edited Before Approval",
+                    create_new_version=True,
+                )
+        db.supersede_approval_requests(
+            db_path,
+            idea_id,
+            ("Publishing Approval", "Final Approval"),
+            reason="Pre-approval metadata/script edited",
+        )
+        db.create_pending_approval_request(db_path, idea_id, normalize_stage_name(gate_stage))
         db.log_activity(
             db_path=db_path,
             idea_id=idea_id,
@@ -402,15 +712,41 @@ def submit_approval_decision(
     if not project:
         return False, "Project not found."
 
+    snapshot_json = ""
+    if decision == "Approved" and norm_gate == "Publishing Approval":
+        latest_qa = db.get_latest_quality_report(db_path, idea_id)
+        if latest_qa is not None and (
+            latest_qa.get("blocking_issues") or latest_qa.get("eligibility_status") == "blocked"
+        ):
+            blockers = "; ".join(str(b) for b in (latest_qa.get("blocking_issues") or [])[:3])
+            return (
+                False,
+                "Publishing Approval blocked by unresolved critical quality or copyright failures"
+                + (f": {blockers}" if blockers else "."),
+            )
+        snapshot_json = json.dumps(build_approval_snapshot(project), ensure_ascii=False)
+
     db.record_approval_decision(
         db_path=db_path,
         idea_id=idea_id,
         gate_stage=cleaned["gate_stage"],
         decision=cleaned["decision"],
         reviewer_notes=cleaned["reviewer_notes"],
+        approved_snapshot_json=snapshot_json,
     )
 
     if decision == "Approved":
+        if norm_gate == "Script Approval" and project.get("script_draft"):
+            db.upsert_script(
+                db_path=db_path,
+                idea_id=idea_id,
+                title=project.get("title", ""),
+                content=project.get("script_draft", ""),
+                word_count=int(project.get("script_word_count") or 0),
+                format_type=project.get("script_format", "Long-form (5-10m)"),
+                status="Approved",
+                create_new_version=False,
+            )
         next_stage = get_next_stage(norm_gate)
         if next_stage:
             next_status = (

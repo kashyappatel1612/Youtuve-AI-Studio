@@ -207,6 +207,13 @@ def generate_local_seo_package(idea: dict[str, Any]) -> SEOPackage:
         desc_parts.append(f"Overview: {notes[:400]}")
     if chapters:
         desc_parts.extend(["", "Chapters:", chapters])
+    attributions = [
+        str(a.get("attribution_text") or "").strip()
+        for a in (idea.get("media_assets") or [])
+        if a.get("license_status") != "Original Creation" and str(a.get("attribution_text") or "").strip()
+    ]
+    if attributions:
+        desc_parts.extend(["", "Media Credits:", *list(dict.fromkeys(attributions))])
     desc_parts.extend(["", hashtags])
     description = "\n".join(desc_parts).strip()
 
@@ -339,6 +346,13 @@ def save_seo_package(
         updated = db.update_video_idea_fields(db_path, idea_id, **updates)
         if not updated:
             return False, "Project not found."
+        if reset_preview_approval:
+            db.supersede_approval_requests(
+                db_path,
+                idea_id,
+                ("Publishing Approval", "Final Approval"),
+                reason="SEO metadata updated",
+            )
         db.log_activity(
             db_path=db_path,
             idea_id=idea_id,

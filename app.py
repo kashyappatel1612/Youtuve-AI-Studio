@@ -103,12 +103,42 @@ def main() -> None:
 
     try:
         config = bootstrap_runtime()
+        if not hasattr(config, "visual_mode") or not hasattr(config, "render_backend"):
+            bootstrap_runtime.clear()
+            config = load_config()
     except Exception as exc:  # noqa: BLE001
         st.error("Failed to initialize YouTube AI Studio runtime.")
         st.code(str(exc))
         return
 
+    pending_page = st.session_state.pop("pending_nav_page", None)
+    if pending_page:
+        matching_label = next(
+            (f"{icon} {name}" for name, icon in PAGE_DEFINITIONS if name == pending_page),
+            None,
+        )
+        if matching_label:
+            st.session_state["nav_page_radio"] = matching_label
+
     selected_page = render_sidebar(config)
+    flash = st.session_state.pop("flash_message", None)
+    if isinstance(flash, tuple) and len(flash) == 2:
+        level, text = flash
+        if level == "success":
+            st.success(text)
+        elif level == "warning":
+            st.warning(text)
+        elif level == "error":
+            st.error(text)
+        else:
+            st.info(text)
+
+    flash_toast = st.session_state.pop("flash_toast", None)
+    if isinstance(flash_toast, tuple) and len(flash_toast) == 2:
+        t_level, t_text = flash_toast
+        t_icon = "✅" if t_level == "success" else ("⚠️" if t_level == "warning" else "❌")
+        st.toast(t_text, icon=t_icon)
+
     page_renderer = PAGE_REGISTRY.get(selected_page, overview.render)
     run_with_error_boundary(page_renderer, config)
 

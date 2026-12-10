@@ -17,6 +17,9 @@ if ENV_FILE.exists():
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 VALID_AI_PROVIDERS = frozenset({"ollama", "openai", "gemini"})
 VALID_TTS_PROVIDERS = frozenset({"edge_tts", "elevenlabs"})
+VALID_AUTOMATION_MODES = frozenset({"manual", "hybrid", "paused"})
+VALID_RENDER_BACKENDS = frozenset({"auto", "ffmpeg", "imageio", "wsl", "pyav", "opencv"})
+VALID_VISUAL_MODES = frozenset({"ai_image", "stock", "hybrid", "manual"})
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -59,6 +62,7 @@ class AppConfig:
     database_url: str
     ffmpeg_enabled: bool
     ffmpeg_path: str
+    render_backend: str
     youtube_publishing_enabled: bool
     ai_provider: str
     ollama_base_url: str
@@ -76,8 +80,19 @@ class AppConfig:
     youtube_channel_id: str
     youtube_client_secrets_file: str
     automation_enabled: bool
+    automation_mode: str
+    hybrid_require_script_approval: bool
     weekly_plan_day: str
     production_poll_minutes: int
+    worker_poll_seconds: int
+    default_timezone: str
+    pexels_api_key_set: bool
+    pixabay_api_key_set: bool
+    visual_mode: str = "hybrid"
+    visual_style: str = "clean modern editorial illustration, dramatic studio lighting, crisp depth"
+    gemini_image_model: str = "imagen-3.0-generate-002"
+    intro_clip_path: str = ""
+    outro_clip_path: str = ""
 
 
 def validate_config(config: AppConfig) -> list[str]:
@@ -91,9 +106,21 @@ def validate_config(config: AppConfig) -> list[str]:
         warnings.append(
             f"Unsupported AI_PROVIDER '{config.ai_provider}'; expected one of {sorted(VALID_AI_PROVIDERS)}."
         )
+    if config.automation_mode not in VALID_AUTOMATION_MODES:
+        warnings.append(
+            f"Unsupported AUTOMATION_MODE '{config.automation_mode}'; expected one of {sorted(VALID_AUTOMATION_MODES)}."
+        )
     if config.tts_provider not in VALID_TTS_PROVIDERS:
         warnings.append(
             f"Unsupported TTS_PROVIDER '{config.tts_provider}'; expected one of {sorted(VALID_TTS_PROVIDERS)}."
+        )
+    if config.render_backend not in VALID_RENDER_BACKENDS:
+        warnings.append(
+            f"Unsupported RENDER_BACKEND '{config.render_backend}'; expected one of {sorted(VALID_RENDER_BACKENDS)}."
+        )
+    if config.visual_mode not in VALID_VISUAL_MODES:
+        warnings.append(
+            f"Unsupported VISUAL_MODE '{config.visual_mode}'; expected one of {sorted(VALID_VISUAL_MODES)}."
         )
     if not config.db_path.name.endswith(".db"):
         warnings.append(f"SQLITE_DB_PATH '{config.db_path}' does not end with '.db'.")
@@ -137,8 +164,30 @@ def load_config(env_file: Path | None = None) -> AppConfig:
     # Foundation/policy rule: FFmpeg remains disabled unless explicitly approved and enabled.
     ffmpeg_enabled = _parse_bool(os.getenv("FFMPEG_ENABLED"), default=False)
     ffmpeg_path = os.getenv("FFMPEG_PATH", "").strip()
+    raw_render_backend = os.getenv("RENDER_BACKEND", "auto").strip().lower() or "auto"
+    render_backend = raw_render_backend if raw_render_backend in VALID_RENDER_BACKENDS else "auto"
 
     database_url = f"sqlite:///{db_path.as_posix()}"
+
+    raw_automation_mode = os.getenv("AUTOMATION_MODE", "").strip().lower()
+    automation_enabled = _parse_bool(os.getenv("AUTOMATION_ENABLED"), default=False)
+    if raw_automation_mode in VALID_AUTOMATION_MODES:
+        automation_mode = raw_automation_mode
+    else:
+        automation_mode = "hybrid" if automation_enabled else "manual"
+
+    raw_visual_mode = os.getenv("VISUAL_MODE", "hybrid").strip().lower() or "hybrid"
+    visual_mode = raw_visual_mode if raw_visual_mode in VALID_VISUAL_MODES else "hybrid"
+    visual_style = (
+        os.getenv(
+            "VISUAL_STYLE",
+            "clean modern editorial illustration, dramatic studio lighting, crisp depth",
+        ).strip()
+        or "clean modern editorial illustration, dramatic studio lighting, crisp depth"
+    )
+    gemini_image_model = os.getenv("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip() or "imagen-3.0-generate-002"
+    intro_clip_path = os.getenv("INTRO_CLIP_PATH", "").strip()
+    outro_clip_path = os.getenv("OUTRO_CLIP_PATH", "").strip()
 
     return AppConfig(
         app_name=os.getenv("APP_NAME", "YouTube AI Studio").strip() or "YouTube AI Studio",
@@ -159,13 +208,14 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         database_url=database_url,
         ffmpeg_enabled=ffmpeg_enabled,
         ffmpeg_path=ffmpeg_path,
+        render_backend=render_backend,
         youtube_publishing_enabled=False,
         ai_provider=ai_provider,
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
         or "http://localhost:11434",
         ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2:3b").strip() or "llama3.2:3b",
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview",
         ai_request_timeout=_parse_int(os.getenv("AI_REQUEST_TIMEOUT"), default=120, minimum=5),
         tts_provider=tts_provider,
         tts_default_voice=os.getenv("TTS_DEFAULT_VOICE", "en-IN-NeerjaNeural").strip()
@@ -177,9 +227,22 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         youtube_api_key_set=bool(os.getenv("YOUTUBE_API_KEY", "").strip()),
         youtube_channel_id=os.getenv("YOUTUBE_CHANNEL_ID", "").strip(),
         youtube_client_secrets_file=os.getenv("YOUTUBE_CLIENT_SECRETS_FILE", "").strip(),
-        automation_enabled=_parse_bool(os.getenv("AUTOMATION_ENABLED"), default=False),
+        automation_enabled=automation_enabled,
+        automation_mode=automation_mode,
+        hybrid_require_script_approval=_parse_bool(
+            os.getenv("HYBRID_REQUIRE_SCRIPT_APPROVAL"), default=False
+        ),
         weekly_plan_day=os.getenv("WEEKLY_PLAN_DAY", "mon").strip().lower() or "mon",
         production_poll_minutes=_parse_int(os.getenv("PRODUCTION_POLL_MINUTES"), default=15, minimum=1),
+        worker_poll_seconds=_parse_int(os.getenv("WORKER_POLL_SECONDS"), default=10, minimum=2),
+        default_timezone=os.getenv("STUDIO_TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata",
+        pexels_api_key_set=bool(os.getenv("PEXELS_API_KEY", "").strip()),
+        pixabay_api_key_set=bool(os.getenv("PIXABAY_API_KEY", "").strip()),
+        visual_mode=visual_mode,
+        visual_style=visual_style,
+        gemini_image_model=gemini_image_model,
+        intro_clip_path=intro_clip_path,
+        outro_clip_path=outro_clip_path,
     )
 
 
