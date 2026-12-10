@@ -13,96 +13,110 @@ from core.workflow import WORKFLOW_STAGES, get_stage_index
 logger = get_logger("ui")
 
 PAGE_DEFINITIONS: tuple[tuple[str, str], ...] = (
-    ("Overview", "🏠"),
-    ("Topic Research", "🔎"),
-    ("Content Calendar", "🗓️"),
-    ("Script Studio", "📝"),
-    ("Voiceover Studio", "🎙️"),
-    ("Video Production", "🎬"),
-    ("Thumbnail Studio", "🖼️"),
-    ("SEO Studio", "📈"),
-    ("Approval Center", "✅"),
-    ("YouTube Publishing", "📤"),
+    ("Home", "🏠"),
+    ("Videos", "🎬"),
+    ("Calendar", "🗓️"),
     ("Analytics", "📊"),
     ("Settings", "⚙️"),
+)
+
+LEGACY_TOOL_PAGES: tuple[str, ...] = (
+    "Overview",
+    "Topic Research",
+    "Content Calendar",
+    "Script Studio",
+    "Voiceover Studio",
+    "Video Production",
+    "Thumbnail Studio",
+    "SEO Studio",
+    "Approval Center",
+    "YouTube Publishing",
 )
 
 PAGE_NAMES: tuple[str, ...] = tuple(name for name, _ in PAGE_DEFINITIONS)
 
 
 def inject_lightweight_css() -> None:
-    """Inject minimal, theme-safe CSS for responsive cards and badges."""
+    """Inject calm dark-mode CSS optimized for 1920x1080 readability and spacious cards."""
     st.markdown(
         """
         <style>
         .block-container {
-            padding-top: 1.4rem;
-            padding-bottom: 2rem;
-            max-width: 1280px;
+            padding-top: 1.5rem;
+            padding-bottom: 2.5rem;
+            max-width: 1420px;
+        }
+        [data-testid="stSidebar"] {
+            background-color: #0F172A;
+            border-right: 1px solid rgba(148, 163, 184, 0.14);
         }
         .studio-badge {
             display: inline-block;
-            padding: 0.22rem 0.6rem;
+            padding: 0.24rem 0.65rem;
             border-radius: 999px;
             font-size: 0.78rem;
             font-weight: 600;
-            border: 1px solid rgba(128, 128, 128, 0.35);
+            border: 1px solid rgba(148, 163, 184, 0.28);
             vertical-align: middle;
         }
-        .badge-ok { background: rgba(34, 197, 94, 0.14); color: #16a34a; border-color: rgba(34, 197, 94, 0.4); }
-        .badge-warn { background: rgba(234, 179, 8, 0.16); color: #ca8a04; border-color: rgba(234, 179, 8, 0.4); }
-        .badge-blocked { background: rgba(239, 68, 68, 0.14); color: #dc2626; border-color: rgba(239, 68, 68, 0.4); }
-        .badge-neutral { background: rgba(100, 116, 139, 0.14); color: inherit; border-color: rgba(100, 116, 139, 0.35); }
+        .badge-ok { background: rgba(34, 197, 94, 0.16); color: #4ADE80; border-color: rgba(74, 222, 128, 0.35); }
+        .badge-warn { background: rgba(245, 158, 11, 0.18); color: #FBBF24; border-color: rgba(251, 191, 36, 0.38); }
+        .badge-blocked { background: rgba(239, 68, 68, 0.16); color: #F87171; border-color: rgba(248, 113, 113, 0.38); }
+        .badge-neutral { background: rgba(148, 163, 184, 0.14); color: #CBD5E1; border-color: rgba(148, 163, 184, 0.28); }
         .studio-card {
-            padding: 0.9rem 1rem;
-            border-radius: 0.6rem;
-            border: 1px solid rgba(128, 128, 128, 0.25);
-            margin-bottom: 0.75rem;
+            padding: 1rem 1.15rem;
+            border-radius: 0.75rem;
+            background: #131C31;
+            border: 1px solid rgba(148, 163, 184, 0.16);
+            margin-bottom: 0.85rem;
         }
+        .step-pill {
+            padding: 0.45rem 0.55rem;
+            border-radius: 0.5rem;
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            background: #0F172A;
+            font-size: 0.78rem;
+            text-align: center;
+            margin-bottom: 0.35rem;
+        }
+        .step-done { border-color: rgba(74, 222, 128, 0.45); background: rgba(34, 197, 94, 0.12); color: #86EFAC; }
+        .step-current { border-color: #3B82F6; background: rgba(59, 130, 246, 0.2); color: #EFF6FF; font-weight: 600; }
+        .step-redo { border-color: #F59E0B; background: rgba(245, 158, 11, 0.18); color: #FDE68A; font-weight: 600; }
+        .step-issue { border-color: #EF4444; background: rgba(239, 68, 68, 0.16); color: #FCA5A5; font-weight: 600; }
+        .step-locked { opacity: 0.55; color: #94A3B8; }
         .pipeline-step {
             padding: 0.45rem 0.6rem;
             border-radius: 0.45rem;
-            border: 1px solid rgba(128, 128, 128, 0.25);
+            border: 1px solid rgba(148, 163, 184, 0.24);
             font-size: 0.8rem;
             text-align: center;
             margin-bottom: 0.4rem;
         }
-        .pipeline-current {
-            border-color: #2563eb;
-            background: rgba(37, 99, 235, 0.12);
-            font-weight: 600;
-        }
-        .pipeline-done {
-            border-color: rgba(34, 197, 94, 0.45);
-            background: rgba(34, 197, 94, 0.1);
-        }
-        .pipeline-disabled {
-            border-color: rgba(239, 68, 68, 0.4);
-            background: rgba(239, 68, 68, 0.08);
-        }
+        .pipeline-current { border-color: #3B82F6; background: rgba(59, 130, 246, 0.18); font-weight: 600; }
+        .pipeline-done { border-color: rgba(74, 222, 128, 0.45); background: rgba(34, 197, 94, 0.12); }
+        .pipeline-disabled { border-color: rgba(248, 113, 113, 0.4); background: rgba(239, 68, 68, 0.1); }
         .studio-table-wrap {
             overflow-x: auto;
-            border: 1px solid rgba(128, 128, 128, 0.25);
-            border-radius: 0.5rem;
-            margin-bottom: 0.75rem;
+            border: 1px solid rgba(148, 163, 184, 0.2);
+            border-radius: 0.6rem;
+            margin-bottom: 0.85rem;
         }
         .studio-table {
             width: 100%;
             border-collapse: collapse;
-            font-size: 0.88rem;
+            font-size: 0.9rem;
         }
         .studio-table th, .studio-table td {
             text-align: left;
-            padding: 0.48rem 0.7rem;
-            border-bottom: 1px solid rgba(128, 128, 128, 0.18);
+            padding: 0.55rem 0.75rem;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.15);
         }
         .studio-table th {
-            background: rgba(128, 128, 128, 0.08);
+            background: rgba(148, 163, 184, 0.08);
             font-weight: 600;
+            color: #E2E8F0;
         }
-        .studio-table tr:last-child td {
-            border-bottom: none;
-        }
+        .studio-table tr:last-child td { border-bottom: none; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -227,14 +241,67 @@ def render_workflow_strip(current_stage: str | None, ffmpeg_enabled: bool) -> No
 
 
 def run_with_error_boundary(render_fn: Callable[..., None], *args: Any, **kwargs: Any) -> None:
-    """Execute a page render function safely and surface friendly errors."""
+    """Execute a page render function safely and surface friendly errors with recovery."""
     try:
         render_fn(*args, **kwargs)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled UI error in %s: %s", getattr(render_fn, "__name__", "page"), exc)
         st.error(
-            "An unexpected error occurred while rendering this page. "
-            "Details have been written to `logs/studio.log`."
+            "Something went wrong loading this screen. Try refreshing below, or check Settings -> Logs if it continues."
         )
+        if st.button("Try again", key="global_retry_btn"):
+            st.rerun()
         with st.expander("Technical Error Details"):
             st.code(str(exc))
+
+
+def render_empty_state(title: str, next_step: str) -> None:
+    """Display a calm, helpful empty state telling the user what to do next."""
+    st.info(f"**{title}** — {next_step}")
+
+
+def render_friendly_error(
+    what_happened: str,
+    how_to_fix: str,
+    retry_key: str | None = None,
+) -> bool:
+    """Show a plain-language error message with how to fix it and an optional Try again button."""
+    st.error(f"**What happened:** {what_happened}\n\n**How to fix:** {how_to_fix}")
+    if retry_key:
+        return st.button("Try again", key=retry_key)
+    return False
+
+
+def render_workspace_stepper(step_states: list[Any]) -> None:
+    """Render compact 8-step workspace progress bar (done / current / redo / locked / issue)."""
+    cols = st.columns(len(step_states))
+    icon_map = {
+        "done": "✓",
+        "current": "●",
+        "redo": "↻",
+        "issue": "!",
+        "locked": "•",
+    }
+    label_map = {
+        "done": "Done",
+        "current": "Current",
+        "redo": "Needs redo",
+        "issue": "Needs fix",
+        "locked": "Locked",
+    }
+    css_map = {
+        "done": "step-done",
+        "current": "step-current",
+        "redo": "step-redo",
+        "issue": "step-issue",
+        "locked": "step-locked",
+    }
+    for idx, step in enumerate(step_states):
+        with cols[idx]:
+            ic = icon_map.get(step.status, "•")
+            sub = label_map.get(step.status, "")
+            cls = css_map.get(step.status, "step-locked")
+            st.markdown(
+                f'<div class="step-pill {cls}">{ic} {html.escape(step.label)}<br/><small>{sub}</small></div>',
+                unsafe_allow_html=True,
+            )

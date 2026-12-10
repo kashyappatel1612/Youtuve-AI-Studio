@@ -60,6 +60,10 @@ class VideoIdea(Base):
     metadata_preview_approved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     made_for_kids: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     selected_hook: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_archived: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    redo_steps_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    step_drafts_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now

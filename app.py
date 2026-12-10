@@ -13,14 +13,17 @@ from services.capability_service import get_ffmpeg_status
 from services.scheduler_service import get_scheduler
 from services.youtube_auth import get_auth_status
 from ui.layout import (
+    LEGACY_TOOL_PAGES,
     PAGE_DEFINITIONS,
     inject_lightweight_css,
+    render_workspace_stepper,
     run_with_error_boundary,
 )
 from ui.pages import (
     analytics,
     approval_center,
     content_calendar,
+    home,
     overview,
     script_studio,
     seo_studio,
@@ -31,8 +34,63 @@ from ui.pages import (
     voiceover_studio,
     youtube_publishing,
 )
+from core.database import get_video_idea, init_db, list_video_ideas
+from core.workflow_view import WORKSPACE_STEPS, get_four_approval_checks, get_workspace_step_states, stage_to_workspace_step
+
+def _render_stage1_videos_hub(config: AppConfig) -> None:
+    """Stage-1 transitional Videos hub bridging to existing tool screens until Stage 2 builds step files."""
+    st.title("Videos Workspace")
+    st.caption("Pick a video and jump to any of its 8 steps. (Dedicated per-step views arrive in Stage 2.)")
+    active_list = list_video_ideas(config.db_path)
+    if not active_list:
+        st.info("No active videos yet. Head to **Home** and click **+ New video** to get started.")
+        if st.button("Go to Home", type="primary", key="vh_go_home"):
+            st.session_state["pending_nav_page"] = "Home"
+            st.rerun()
+        return
+
+    selected_id = st.session_state.get("selected_project_id")
+    default_idx = next((i for i, p in enumerate(active_list) if p["id"] == selected_id), 0)
+    labels = [f"#{p['id']} — {p['title']} [{stage_to_workspace_step(p['current_stage'])}]" for p in active_list]
+    chosen_lbl = st.selectbox("Select video", options=labels, index=default_idx, key="vh_select_video")
+    proj = active_list[labels.index(chosen_lbl)]
+    st.session_state["selected_project_id"] = proj["id"]
+
+    states = get_workspace_step_states(config.db_path, proj)
+    render_workspace_stepper(states)
+
+    checks = get_four_approval_checks(config.db_path, proj)
+    st.caption(
+        "Approval checks — "
+        + " | ".join(
+            f"{v['label']} ({v['step']}): {'Approved' if v['approved'] else v['decision']}"
+            for v in checks.values()
+        )
+    )
+
+    st.subheader("Open a step")
+    cols = st.columns(4)
+    for idx, step in enumerate(WORKSPACE_STEPS):
+        with cols[idx % 4]:
+            st.write(f"**{step['label']}**")
+            if step["key"] == "Topic":
+                st.caption("Includes Topic Approval")
+            elif step["key"] == "Script":
+                st.caption("Includes Script Approval")
+            elif step["key"] == "Approval":
+                st.caption("Preview + Publishing Approval")
+            if st.button(f"Open {step['key']}", key=f"vh_open_{proj['id']}_{step['key']}", use_container_width=True):
+                st.session_state["active_tool_page"] = step["legacy_page"]
+                st.rerun()
+
 
 PAGE_REGISTRY: dict[str, Callable[[AppConfig], None]] = {
+    "Home": home.render,
+    "Videos": _render_stage1_videos_hub,
+    "Calendar": content_calendar.render,
+    "Analytics": analytics.render,
+    "Settings": settings.render,
+    # Existing tool pages preserved so all Home buttons and workflows stay 100% usable in Stage 1
     "Overview": overview.render,
     "Topic Research": topic_research.render,
     "Content Calendar": content_calendar.render,
@@ -43,8 +101,6 @@ PAGE_REGISTRY: dict[str, Callable[[AppConfig], None]] = {
     "SEO Studio": seo_studio.render,
     "Approval Center": approval_center.render,
     "YouTube Publishing": youtube_publishing.render,
-    "Analytics": analytics.render,
-    "Settings": settings.render,
 }
 
 
@@ -61,10 +117,10 @@ def bootstrap_runtime() -> AppConfig:
 
 
 def render_sidebar(config: AppConfig) -> str:
-    """Render sidebar navigation and compact policy/status summary."""
+    """Render clean 5-item sidebar navigation and plain-language studio status."""
     with st.sidebar:
         st.title("🎬 YouTube AI Studio")
-        st.caption("Lightweight Local Studio · Approval-Gated Pipeline")
+        st.caption("Approval-gated local video studio")
 
         labels = [f"{icon} {name}" for name, icon in PAGE_DEFINITIONS]
         selected_label = st.radio(
@@ -79,14 +135,21 @@ def render_sidebar(config: AppConfig) -> str:
         ffmpeg_status = get_ffmpeg_status(config)
         yt_auth = get_auth_status(config)
         yt_label = (
-            "Connected (OAuth)"
+            "Connected"
             if yt_auth["authenticated"]
-            else ("Secret Ready" if yt_auth["client_secrets_found"] else "Not Connected")
+            else ("Ready to connect" if yt_auth["client_secrets_found"] else "Not connected")
         )
-        st.caption("**Environment Status**")
-        st.caption("• SQLite: Ready")
-        st.caption(f"• Video Production: {ffmpeg_status.status_label}")
-        st.caption(f"• YouTube OAuth: {yt_label}")
+        render_label = (
+            f"Ready ({ffmpeg_status.selected_backend})"
+            if ffmpeg_status.available and ffmpeg_status.selected_backend
+            else ("Ready" if ffmpeg_status.available else "Export fallback")
+        )
+        active_count = len(list_video_ideas(config.db_path))
+        st.caption("**Studio Status**")
+        st.caption(f"• Active videos: {active_count}")
+        st.caption(f"• Video engine: {render_label}")
+        st.caption(f"• YouTube: {yt_label}")
+        st.caption(f"• AI writer: {config.ai_provider.title()}")
 
     return selected_page
 
@@ -113,14 +176,33 @@ def main() -> None:
 
     pending_page = st.session_state.pop("pending_nav_page", None)
     if pending_page:
-        matching_label = next(
-            (f"{icon} {name}" for name, icon in PAGE_DEFINITIONS if name == pending_page),
-            None,
-        )
-        if matching_label:
-            st.session_state["nav_page_radio"] = matching_label
+        if pending_page in LEGACY_TOOL_PAGES:
+            st.session_state["active_tool_page"] = pending_page
+            videos_label = next(
+                (f"{icon} {name}" for name, icon in PAGE_DEFINITIONS if name == "Videos"),
+                None,
+            )
+            if videos_label:
+                st.session_state["nav_page_radio"] = videos_label
+        else:
+            st.session_state.pop("active_tool_page", None)
+            matching_label = next(
+                (f"{icon} {name}" for name, icon in PAGE_DEFINITIONS if name == pending_page),
+                None,
+            )
+            if matching_label:
+                st.session_state["nav_page_radio"] = matching_label
 
+    prev_nav = st.session_state.get("_last_nav_radio")
     selected_page = render_sidebar(config)
+    cur_nav = st.session_state.get("nav_page_radio")
+    if prev_nav is not None and cur_nav != prev_nav:
+        st.session_state.pop("active_tool_page", None)
+    st.session_state["_last_nav_radio"] = cur_nav
+
+    active_tool = st.session_state.get("active_tool_page") if selected_page == "Videos" else None
+    route_page = active_tool or selected_page
+
     flash = st.session_state.pop("flash_message", None)
     if isinstance(flash, tuple) and len(flash) == 2:
         level, text = flash
@@ -139,7 +221,19 @@ def main() -> None:
         t_icon = "✅" if t_level == "success" else ("⚠️" if t_level == "warning" else "❌")
         st.toast(t_text, icon=t_icon)
 
-    page_renderer = PAGE_REGISTRY.get(selected_page, overview.render)
+    if active_tool:
+        nav_b1, nav_b2 = st.columns([1, 4])
+        with nav_b1:
+            if st.button("<- Back to Home", key="legacy_back_home"):
+                st.session_state.pop("active_tool_page", None)
+                st.session_state["pending_nav_page"] = "Home"
+                st.rerun()
+        with nav_b2:
+            if st.button("All 8 steps for this video", key="legacy_to_hub"):
+                st.session_state.pop("active_tool_page", None)
+                st.rerun()
+
+    page_renderer = PAGE_REGISTRY.get(route_page, home.render)
     run_with_error_boundary(page_renderer, config)
 
 

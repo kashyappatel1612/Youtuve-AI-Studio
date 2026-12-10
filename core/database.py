@@ -64,6 +64,10 @@ _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
         "metadata_preview_approved": "INTEGER NOT NULL DEFAULT 0",
         "made_for_kids": "INTEGER NOT NULL DEFAULT 0",
         "selected_hook": "TEXT NOT NULL DEFAULT ''",
+        "is_archived": "INTEGER NOT NULL DEFAULT 0",
+        "archived_at": "DATETIME",
+        "redo_steps_json": "TEXT NOT NULL DEFAULT '[]'",
+        "step_drafts_json": "TEXT NOT NULL DEFAULT '{}'",
         "intended_privacy": "VARCHAR(30) NOT NULL DEFAULT 'private'",
         "source_type": "VARCHAR(30) NOT NULL DEFAULT 'manual'",
         "target_format": "VARCHAR(40) NOT NULL DEFAULT 'Long-form (5-10m)'",
@@ -227,6 +231,7 @@ def _record_schema_migrations(engine: Engine) -> None:
         ("001_foundation_columns", "Ensure legacy foundation columns exist"),
         ("002_hybrid_automation_schema", "Add WAL mode, queue, schedule rules, QA, approval snapshots, and analytics index"),
         ("003_shorts_optimization_and_monitoring", "Add Shorts optimization breakdown, audience/hook metadata, and Shorts analytics snapshot fields"),
+        ("004_ui_redesign_state", "Add soft archive, persistent Needs-redo tracking, and SQLite step drafts"),
     )
     with engine.begin() as conn:
         conn.execute(
@@ -392,6 +397,10 @@ def _serialize_idea(
         "metadata_preview_approved": bool(idea.metadata_preview_approved),
         "made_for_kids": bool(idea.made_for_kids),
         "selected_hook": idea.selected_hook,
+        "is_archived": bool(getattr(idea, "is_archived", 0)),
+        "archived_at": _format_dt(getattr(idea, "archived_at", None)),
+        "redo_steps": _parse_json_obj(getattr(idea, "redo_steps_json", "[]"), []),
+        "step_drafts": _parse_json_obj(getattr(idea, "step_drafts_json", "{}"), {}),
         "script_id": latest_script.id if latest_script else None,
         "script_version": latest_script.version if latest_script else 0,
         "script_draft": latest_script.content if latest_script else "",
@@ -585,10 +594,16 @@ def create_video_idea(
     return idea_id
 
 
-def list_video_ideas(db_path: Path, stage_filter: str | None = None) -> list[dict[str, Any]]:
-    """Return all video ideas with their latest stage summaries, references, and assets."""
+def list_video_ideas(
+    db_path: Path,
+    stage_filter: str | None = None,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    """Return video ideas with their latest stage summaries, references, and assets."""
     with session_scope(db_path) as session:
         stmt = select(VideoIdea).order_by(VideoIdea.updated_at.desc(), VideoIdea.id.desc())
+        if not include_archived:
+            stmt = stmt.where(VideoIdea.is_archived == 0)
         if stage_filter:
             normalized_filter = normalize_stage_name(stage_filter)
             legacy_matches = [k for k, v in {"Topic Research": "Research", "Script Generation": "Script", "Video Production": "Video Rendering", "Final Approval": "Publishing Approval", "YouTube Publishing": "YouTube Upload"}.items() if v == normalized_filter]
@@ -665,6 +680,10 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
         "metadata_preview_approved",
         "made_for_kids",
         "selected_hook",
+        "is_archived",
+        "archived_at",
+        "redo_steps_json",
+        "step_drafts_json",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -1854,6 +1873,134 @@ def get_latest_quality_report(
             "eligibility_status": rep.eligibility_status,
             "created_at": _format_dt(rep.created_at),
         }
+
+
+def archive_video_idea(db_path: Path, idea_id: int) -> bool:
+    """Soft-archive a VideoIdea without permanently deleting any user data."""
+    now = utc_now()
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            return False
+        idea.is_archived = 1
+        idea.archived_at = now
+        idea.updated_at = now
+        session.add(
+            ActivityLog(
+                idea_id=idea_id,
+                stage=idea.current_stage,
+                action="Video Archived",
+                details=f"Archived '{idea.title}' (recoverable via Restore)",
+            )
+        )
+        return True
+
+
+def restore_video_idea(db_path: Path, idea_id: int) -> bool:
+    """Restore a soft-archived VideoIdea back into active studio views."""
+    now = utc_now()
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            return False
+        idea.is_archived = 0
+        idea.archived_at = None
+        idea.updated_at = now
+        session.add(
+            ActivityLog(
+                idea_id=idea_id,
+                stage=idea.current_stage,
+                action="Video Restored",
+                details=f"Restored '{idea.title}' from archive",
+            )
+        )
+        return True
+
+
+def set_redo_steps(db_path: Path, idea_id: int, steps: list[str]) -> list[str]:
+    """Persist ordered list of workspace step keys marked 'Needs redo' in SQLite."""
+    clean_steps = list(dict.fromkeys(str(s).strip() for s in steps if str(s).strip()))
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            return []
+        idea.redo_steps_json = json.dumps(clean_steps, ensure_ascii=False)
+        idea.updated_at = utc_now()
+        return clean_steps
+
+
+def mark_redo_steps(db_path: Path, idea_id: int, steps_to_add: list[str]) -> list[str]:
+    """Merge step keys into VideoIdea.redo_steps_json in SQLite."""
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            return []
+        current = _parse_json_obj(idea.redo_steps_json, [])
+        if not isinstance(current, list):
+            current = []
+        merged = list(dict.fromkeys([*current, *(str(s).strip() for s in steps_to_add if str(s).strip())]))
+        idea.redo_steps_json = json.dumps(merged, ensure_ascii=False)
+        idea.updated_at = utc_now()
+        return merged
+
+
+def clear_redo_step(db_path: Path, idea_id: int, step_key: str) -> list[str]:
+    """Clear a completed/re-verified step from VideoIdea.redo_steps_json in SQLite."""
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            return []
+        current = _parse_json_obj(idea.redo_steps_json, [])
+        if not isinstance(current, list):
+            current = []
+        remaining = [s for s in current if str(s).lower() != step_key.strip().lower()]
+        idea.redo_steps_json = json.dumps(remaining, ensure_ascii=False)
+        idea.updated_at = utc_now()
+        return remaining
+
+
+def save_step_draft(db_path: Path, idea_id: int, step_key: str, draft_data: dict[str, Any]) -> bool:
+    """Persist per-step unsaved/in-progress form drafts in SQLite across restarts."""
+    with session_scope(db_path) as session:
+        idea = session.get(VideoIdea, idea_id)
+        if idea is None:
+            return False
+        drafts = _parse_json_obj(idea.step_drafts_json, {})
+        if not isinstance(drafts, dict):
+            drafts = {}
+        drafts[str(step_key).strip()] = draft_data
+        idea.step_drafts_json = json.dumps(drafts, ensure_ascii=False)
+        idea.updated_at = utc_now()
+        return True
+
+
+def cancel_scheduled_publishes_for_idea(
+    db_path: Path,
+    idea_id: int,
+    reason: str = "Upstream edit requires re-approval",
+) -> int:
+    """Cancel any active/pending scheduled publishes for this VideoIdea until re-approved."""
+    now = utc_now()
+    cancelled = 0
+    with session_scope(db_path) as session:
+        rows = list(
+            session.scalars(
+                select(PublishScheduleQueue).where(
+                    PublishScheduleQueue.idea_id == idea_id,
+                    PublishScheduleQueue.status.in_(["scheduled", "uploading"]),
+                )
+            ).all()
+        )
+        for row in rows:
+            row.status = "cancelled"
+            row.last_error = f"Blocked: {reason}"[:1000]
+            row.updated_at = now
+            cancelled += 1
+        idea = session.get(VideoIdea, idea_id)
+        if idea is not None and idea.target_publish_at_utc is not None:
+            idea.target_publish_at_utc = None
+            idea.updated_at = now
+    return cancelled
 
 
 def get_all_table_row_counts(db_path: Path) -> dict[str, int]:

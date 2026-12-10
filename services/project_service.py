@@ -193,7 +193,7 @@ def invalidate_downstream_approvals(
     from_stage: str,
     reason: str,
 ) -> None:
-    """Invalidate downstream approvals and preview flags when upstream artifacts change."""
+    """Invalidate downstream approvals, cancel scheduled publishes, and persist Needs-redo steps in SQLite."""
     norm = normalize_stage_name(from_stage)
     idx = get_stage_index(norm)
     gates_to_supersede: list[str] = []
@@ -203,11 +203,39 @@ def invalidate_downstream_approvals(
     if "Publishing Approval" in gates_to_supersede:
         gates_to_supersede.append("Final Approval")
 
+    had_active_approval = any(db.has_stage_approval(db_path, idea_id, (gate,))[0] for gate in gates_to_supersede)
+
     if gates_to_supersede:
         db.supersede_approval_requests(db_path, idea_id, tuple(gates_to_supersede), reason=reason)
 
+    # Cancel any queued/scheduled YouTube publishes whenever approvals/artifacts change upstream
+    cancelled_schedules = 0
+    if "Publishing Approval" in gates_to_supersede:
+        cancelled_schedules = db.cancel_scheduled_publishes_for_idea(db_path, idea_id, reason=reason)
+
+    project = db.get_video_idea(db_path, idea_id)
+    was_preview_approved = bool(project and project.get("video_preview_approved")) if idx <= get_stage_index("Video Rendering") else False
+    was_meta_approved = bool(project and project.get("metadata_preview_approved")) if idx <= get_stage_index("SEO") else False
+
+    if project and (had_active_approval or cancelled_schedules > 0 or was_preview_approved or was_meta_approved):
+        step_mapping: tuple[tuple[str, str, bool], ...] = (
+            ("Script", "Script", bool(project.get("script_draft"))),
+            ("Voiceover", "Voiceover", bool(project.get("voiceover_audio_path"))),
+            ("Video Rendering", "Video", bool(project.get("video_output_path") or project.get("video_preview_path") or project.get("media_assets"))),
+            ("Thumbnail", "Thumbnail", bool(project.get("thumbnails"))),
+            ("SEO", "SEO", bool(project.get("seo_description") or project.get("metadata_preview_approved"))),
+            ("Publishing Approval", "Approval", get_stage_index(project["current_stage"]) >= get_stage_index("Final Preview")),
+            ("YouTube Upload", "Publish", get_stage_index(project["current_stage"]) >= get_stage_index("Publishing Approval")),
+        )
+        redo_to_mark = [
+            step_label
+            for stage_key, step_label, had_work in step_mapping
+            if get_stage_index(stage_key) > idx and had_work
+        ]
+        if redo_to_mark:
+            db.mark_redo_steps(db_path, idea_id, redo_to_mark)
+
     if idx <= get_stage_index("Video Rendering"):
-        project = db.get_video_idea(db_path, idea_id)
         if project and project.get("video_id"):
             db.upsert_generated_video_notes(
                 db_path=db_path,
@@ -736,7 +764,13 @@ def submit_approval_decision(
     )
 
     if decision == "Approved":
+        if norm_gate == "Topic Approval":
+            db.clear_redo_step(db_path, idea_id, "Topic")
+        elif norm_gate == "Publishing Approval":
+            db.clear_redo_step(db_path, idea_id, "Approval")
+            db.clear_redo_step(db_path, idea_id, "Publish")
         if norm_gate == "Script Approval" and project.get("script_draft"):
+            db.clear_redo_step(db_path, idea_id, "Script")
             db.upsert_script(
                 db_path=db_path,
                 idea_id=idea_id,

@@ -221,6 +221,13 @@ def upload_approved_video(
     if not idea.get("metadata_preview_approved"):
         raise WorkflowPolicyError("Upload blocked: SEO metadata preview has not been confirmed yet.")
 
+    redo_steps = list(idea.get("redo_steps") or [])
+    if redo_steps:
+        raise WorkflowPolicyError(
+            "Upload blocked: An earlier step was edited and later steps need to be redone and re-approved: "
+            + ", ".join(redo_steps)
+        )
+
     latest_qa = db.get_latest_quality_report(config.db_path, idea_id)
     if latest_qa is not None and (
         latest_qa.get("blocking_issues") or latest_qa.get("eligibility_status") == "blocked"

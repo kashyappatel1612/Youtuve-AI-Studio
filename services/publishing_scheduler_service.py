@@ -392,6 +392,11 @@ def process_single_scheduled_publish(
     approved, _ = db.has_final_approval(config.db_path, idea_id)
     if not approved:
         raise WorkflowPolicyError(f"Scheduled upload blocked: Project #{idea_id} lacks active Publishing Approval.")
+    idea = db.get_video_idea(config.db_path, idea_id)
+    if idea and idea.get("redo_steps"):
+        raise WorkflowPolicyError(
+            f"Scheduled upload blocked: Project #{idea_id} has steps marked Needs redo ({', '.join(idea['redo_steps'])})."
+        )
 
     with db.session_scope(config.db_path) as session:
         q = session.execute(

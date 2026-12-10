@@ -1,4 +1,4 @@
-"""Independent Streamlit dashboard tests across all 12 pages."""
+"""Independent Streamlit dashboard tests across top-level navigation and workflow pages."""
 
 from __future__ import annotations
 
@@ -45,12 +45,19 @@ class TestStreamlitDashboard(unittest.TestCase):
 
                     radio = at.radio(key="nav_page_radio")
                     options = list(radio.options)
-                    self.assertEqual(len(options), 12)
+                    self.assertEqual(len(options), 5)
 
                     for option in options:
                         radio.set_value(option).run()
                         self.assertFalse(at.exception, msg=f"Page '{option}' raised exception: {at.exception}")
                         self.assertFalse(at.error, msg=f"Page '{option}' triggered error boundary: {at.error}")
+
+                    from ui.layout import LEGACY_TOOL_PAGES
+                    for tool_page in LEGACY_TOOL_PAGES:
+                        at.session_state["pending_nav_page"] = tool_page
+                        at.run()
+                        self.assertFalse(at.exception, msg=f"Tool page '{tool_page}' raised exception: {at.exception}")
+                        self.assertFalse(at.error, msg=f"Tool page '{tool_page}' triggered error boundary: {at.error}")
                 finally:
                     st.cache_resource.clear()
                     url = db.get_database_url(db_path)
@@ -114,9 +121,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     st.cache_resource.clear()
                     at = AppTest.from_file(APP_PATH, default_timeout=30)
                     at.run()
-                    radio = at.radio(key="nav_page_radio")
-                    vo_opt = next(o for o in radio.options if "Voiceover Studio" in o)
-                    radio.set_value(vo_opt).run()
+                    at.session_state["pending_nav_page"] = "Voiceover Studio"
+                    at.run()
                     self.assertFalse(at.exception)
 
                     adv_btn = next(b for b in at.button if b.key == f"next_video_{idea_id}")
@@ -129,7 +135,7 @@ class TestStreamlitDashboard(unittest.TestCase):
                     self.assertEqual(updated["current_stage"], "Visuals")
                     self.assertEqual(updated["stage_status"], "In Progress")
 
-                    self.assertIn("Video Production", at.radio(key="nav_page_radio").value)
+                    self.assertIn("Video Production", str(at.session_state["active_tool_page"]))
                     self.assertTrue(
                         any("visuals" in s.value.lower() for s in at.success),
                         msg=f"Expected success banner after advancing, got {[s.value for s in at.success]}",
@@ -199,9 +205,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     at.run()
 
                     # 1. Submit for Topic Approval from Topic Research
-                    radio = at.radio(key="nav_page_radio")
-                    tr_opt = next(o for o in radio.options if "Topic Research" in o)
-                    radio.set_value(tr_opt).run()
+                    at.session_state["pending_nav_page"] = "Topic Research"
+                    at.run()
                     self.assertFalse(at.exception)
 
                     sub_btn = next(b for b in at.button if b.key == f"send_topic_approval_{idea_id}")
@@ -215,8 +220,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     self.assertEqual(pending[0]["decision"], "Pending")
 
                     # 2. Verify pending request appears in Approval Center and Approve it
-                    ac_opt = next(o for o in at.radio(key="nav_page_radio").options if "Approval Center" in o)
-                    at.radio(key="nav_page_radio").set_value(ac_opt).run()
+                    at.session_state["pending_nav_page"] = "Approval Center"
+                    at.run()
                     self.assertFalse(at.exception)
                     md_text = "\n".join(m.value for m in at.markdown)
                     self.assertIn("Existing Unapproved Project", md_text)
@@ -236,8 +241,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     st.cache_resource.clear()
                     at2 = AppTest.from_file(APP_PATH, default_timeout=30)
                     at2.run()
-                    ac_opt2 = next(o for o in at2.radio(key="nav_page_radio").options if "Approval Center" in o)
-                    at2.radio(key="nav_page_radio").set_value(ac_opt2).run()
+                    at2.session_state["pending_nav_page"] = "Approval Center"
+                    at2.run()
                     topic_ok_after_restart, _ = db.has_stage_approval(db_path, idea_id, ("Topic Approval",))
                     self.assertTrue(topic_ok_after_restart)
 
@@ -253,8 +258,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     self.assertFalse(at2.exception)
 
                     # 4. Existing script & voiceover remain intact and Voiceover Studio advances to Visuals
-                    vo_opt2 = next(o for o in at2.radio(key="nav_page_radio").options if "Voiceover Studio" in o)
-                    at2.radio(key="nav_page_radio").set_value(vo_opt2).run()
+                    at2.session_state["pending_nav_page"] = "Voiceover Studio"
+                    at2.run()
                     adv_btn = next(b for b in at2.button if b.key == f"next_video_{idea_id}")
                     adv_btn.click().run()
                     self.assertFalse(at2.exception)
@@ -291,8 +296,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     st.cache_resource.clear()
                     at = AppTest.from_file(APP_PATH, default_timeout=30)
                     at.run()
-                    vp_opt = next(o for o in at.radio(key="nav_page_radio").options if "Video Production" in o)
-                    at.radio(key="nav_page_radio").set_value(vp_opt).run()
+                    at.session_state["pending_nav_page"] = "Video Production"
+                    at.run()
                     self.assertFalse(at.exception)
 
                     # Default: Original Creation + Shared / Background Music -> Scene Number & License Source hidden
