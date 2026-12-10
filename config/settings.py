@@ -20,6 +20,8 @@ VALID_TTS_PROVIDERS = frozenset({"edge_tts", "elevenlabs"})
 VALID_AUTOMATION_MODES = frozenset({"manual", "hybrid", "paused"})
 VALID_RENDER_BACKENDS = frozenset({"auto", "ffmpeg", "imageio", "wsl", "pyav", "opencv"})
 VALID_VISUAL_MODES = frozenset({"ai_image", "stock", "hybrid", "manual"})
+DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
+RETIRED_IMAGE_MODEL_PREFIXES = ("imagen-3", "imagen-4")
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -63,7 +65,6 @@ class AppConfig:
     ffmpeg_enabled: bool
     ffmpeg_path: str
     render_backend: str
-    youtube_publishing_enabled: bool
     ai_provider: str
     ollama_base_url: str
     ollama_model: str
@@ -90,7 +91,7 @@ class AppConfig:
     pixabay_api_key_set: bool
     visual_mode: str = "hybrid"
     visual_style: str = "clean modern editorial illustration, dramatic studio lighting, crisp depth"
-    gemini_image_model: str = "imagen-3.0-generate-002"
+    gemini_image_model: str = DEFAULT_GEMINI_IMAGE_MODEL
     intro_clip_path: str = ""
     outro_clip_path: str = ""
 
@@ -185,7 +186,10 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         ).strip()
         or "clean modern editorial illustration, dramatic studio lighting, crisp depth"
     )
-    gemini_image_model = os.getenv("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip() or "imagen-3.0-generate-002"
+    gemini_image_model = os.getenv("GEMINI_IMAGE_MODEL", DEFAULT_GEMINI_IMAGE_MODEL).strip() or DEFAULT_GEMINI_IMAGE_MODEL
+    if gemini_image_model.lower().startswith(RETIRED_IMAGE_MODEL_PREFIXES):
+        # Google shut down the Imagen 3/4 endpoints (they return 404); use the current Gemini image model.
+        gemini_image_model = DEFAULT_GEMINI_IMAGE_MODEL
     intro_clip_path = os.getenv("INTRO_CLIP_PATH", "").strip()
     outro_clip_path = os.getenv("OUTRO_CLIP_PATH", "").strip()
 
@@ -209,7 +213,6 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         ffmpeg_enabled=ffmpeg_enabled,
         ffmpeg_path=ffmpeg_path,
         render_backend=render_backend,
-        youtube_publishing_enabled=False,
         ai_provider=ai_provider,
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
         or "http://localhost:11434",

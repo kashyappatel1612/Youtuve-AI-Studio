@@ -718,7 +718,7 @@ def _try_gemini_imagen(
     api_key: str,
 ) -> dict[str, Any] | None:
     """Generate a single scene image using Gemini Imagen (:predict) or Gemini native image model."""
-    model = (config.gemini_image_model or "imagen-3.0-generate-002").strip()
+    model = (config.gemini_image_model or "gemini-3.1-flash-image").strip()
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     try:
         if "imagen" in model.lower():
@@ -754,7 +754,12 @@ def _try_gemini_imagen(
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         payload = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+            "generationConfig": {
+                "responseModalities": ["IMAGE", "TEXT"],
+                "imageConfig": {
+                    "aspectRatio": aspect_ratio if aspect_ratio in {"16:9", "9:16", "1:1"} else "16:9",
+                },
+            },
         }
         resp = _request_with_retry(
             "POST", url, headers=headers, json_body=payload, timeout=60, api_name="gemini_image_gen"

@@ -46,3 +46,13 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# SQLite shared-memory file and local DB backups
+*.db-shm
+data/backups/
+
+# Rendered media and scene manifests inside per-project draft folders
+content/drafts/**/*.mp4
+content/drafts/**/scenes.json
+content/drafts/**/assets/
+content/previews/

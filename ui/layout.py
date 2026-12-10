@@ -37,50 +37,141 @@ PAGE_NAMES: tuple[str, ...] = tuple(name for name, _ in PAGE_DEFINITIONS)
 
 
 def inject_lightweight_css() -> None:
-    """Inject calm dark-mode CSS optimized for 1920x1080 readability and spacious cards."""
+    """Inject calm charcoal/coral dark-mode CSS tuned for 1920x1080 Chrome with zero clipped buttons/text."""
     st.markdown(
         """
         <style>
         .block-container {
-            padding-top: 1.5rem;
-            padding-bottom: 2.5rem;
-            max-width: 1420px;
+            padding-top: 1.05rem !important;
+            padding-bottom: 1.25rem !important;
+            padding-left: 1.85rem !important;
+            padding-right: 1.85rem !important;
+            max-width: 100% !important;
+        }
+        [data-testid="stHeader"] {
+            background: transparent !important;
+            height: 2.1rem !important;
+        }
+        [data-testid="stAppDeployButton"], .stAppDeployButton {
+            display: none !important;
         }
         [data-testid="stSidebar"] {
-            background-color: #0F172A;
-            border-right: 1px solid rgba(148, 163, 184, 0.14);
+            background-color: #191D24 !important;
+            border-right: 1px solid rgba(148, 163, 184, 0.14) !important;
+            min-width: 195px !important;
+            max-width: 215px !important;
+        }
+        [data-testid="stSidebar"] > div:first-child {
+            padding-top: 1rem !important;
+            padding-left: 0.85rem !important;
+            padding-right: 0.85rem !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] {
+            gap: 0.2rem !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child {
+            display: none !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] label {
+            padding: 0.48rem 0.78rem !important;
+            border-radius: 0.5rem !important;
+            margin: 0 !important;
+            width: 100% !important;
+            transition: background-color 0.12s ease !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] label:has(input:checked) {
+            background-color: rgba(148, 163, 184, 0.18) !important;
+            font-weight: 600 !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] label p {
+            font-size: 0.96rem !important;
+            line-height: 1.25 !important;
+        }
+        h1 {
+            font-size: 1.75rem !important;
+            font-weight: 700 !important;
+            margin-top: 0 !important;
+            margin-bottom: 0.2rem !important;
+            line-height: 1.2 !important;
+        }
+        h2 {
+            font-size: 1.22rem !important;
+            font-weight: 600 !important;
+            margin-top: 0.35rem !important;
+            margin-bottom: 0.25rem !important;
+        }
+        h3 {
+            font-size: 1.05rem !important;
+            font-weight: 600 !important;
+            margin-top: 0.2rem !important;
+            margin-bottom: 0.2rem !important;
+        }
+        hr {
+            margin: 0.65rem 0 !important;
+        }
+        button[kind] {
+            white-space: normal !important;
+            word-break: normal !important;
+            overflow-wrap: break-word !important;
+            height: auto !important;
+            min-height: 2.25rem !important;
+            line-height: 1.25 !important;
+            padding: 0.42rem 0.85rem !important;
+        }
+        button[kind="primary"] {
+            background-color: #EF5350 !important;
+            border-color: #EF5350 !important;
+            color: #FFFFFF !important;
+            font-weight: 600 !important;
+        }
+        button[kind="primary"]:hover {
+            background-color: #E04340 !important;
+            border-color: #E04340 !important;
+        }
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            border-radius: 0.65rem !important;
+            border-color: rgba(148, 163, 184, 0.2) !important;
+            background-color: #191D25 !important;
+        }
+        video, [data-testid="stVideo"], [data-testid="stVideo"] video {
+            max-height: 310px !important;
+            width: 100% !important;
+            object-fit: contain !important;
+            background: #0D1016 !important;
+            border-radius: 0.5rem !important;
         }
         .studio-badge {
             display: inline-block;
-            padding: 0.24rem 0.65rem;
+            padding: 0.22rem 0.62rem;
             border-radius: 999px;
             font-size: 0.78rem;
             font-weight: 600;
             border: 1px solid rgba(148, 163, 184, 0.28);
             vertical-align: middle;
+            white-space: nowrap;
         }
         .badge-ok { background: rgba(34, 197, 94, 0.16); color: #4ADE80; border-color: rgba(74, 222, 128, 0.35); }
         .badge-warn { background: rgba(245, 158, 11, 0.18); color: #FBBF24; border-color: rgba(251, 191, 36, 0.38); }
         .badge-blocked { background: rgba(239, 68, 68, 0.16); color: #F87171; border-color: rgba(248, 113, 113, 0.38); }
         .badge-neutral { background: rgba(148, 163, 184, 0.14); color: #CBD5E1; border-color: rgba(148, 163, 184, 0.28); }
         .studio-card {
-            padding: 1rem 1.15rem;
-            border-radius: 0.75rem;
-            background: #131C31;
-            border: 1px solid rgba(148, 163, 184, 0.16);
-            margin-bottom: 0.85rem;
+            padding: 0.85rem 1.05rem;
+            border-radius: 0.65rem;
+            background: #191D25;
+            border: 1px solid rgba(148, 163, 184, 0.18);
+            margin-bottom: 0.65rem;
         }
         .step-pill {
-            padding: 0.45rem 0.55rem;
+            padding: 0.4rem 0.5rem;
             border-radius: 0.5rem;
             border: 1px solid rgba(148, 163, 184, 0.22);
-            background: #0F172A;
+            background: #141820;
             font-size: 0.78rem;
             text-align: center;
-            margin-bottom: 0.35rem;
+            margin-bottom: 0.3rem;
         }
         .step-done { border-color: rgba(74, 222, 128, 0.45); background: rgba(34, 197, 94, 0.12); color: #86EFAC; }
-        .step-current { border-color: #3B82F6; background: rgba(59, 130, 246, 0.2); color: #EFF6FF; font-weight: 600; }
+        .step-current { border-color: #EF5350; background: rgba(239, 83, 80, 0.16); color: #EFF6FF; font-weight: 600; }
         .step-redo { border-color: #F59E0B; background: rgba(245, 158, 11, 0.18); color: #FDE68A; font-weight: 600; }
         .step-issue { border-color: #EF4444; background: rgba(239, 68, 68, 0.16); color: #FCA5A5; font-weight: 600; }
         .step-locked { opacity: 0.55; color: #94A3B8; }
@@ -92,14 +183,14 @@ def inject_lightweight_css() -> None:
             text-align: center;
             margin-bottom: 0.4rem;
         }
-        .pipeline-current { border-color: #3B82F6; background: rgba(59, 130, 246, 0.18); font-weight: 600; }
+        .pipeline-current { border-color: #EF5350; background: rgba(239, 83, 80, 0.18); font-weight: 600; }
         .pipeline-done { border-color: rgba(74, 222, 128, 0.45); background: rgba(34, 197, 94, 0.12); }
         .pipeline-disabled { border-color: rgba(248, 113, 113, 0.4); background: rgba(239, 68, 68, 0.1); }
         .studio-table-wrap {
             overflow-x: auto;
             border: 1px solid rgba(148, 163, 184, 0.2);
             border-radius: 0.6rem;
-            margin-bottom: 0.85rem;
+            margin-bottom: 0.75rem;
         }
         .studio-table {
             width: 100%;
@@ -108,7 +199,7 @@ def inject_lightweight_css() -> None:
         }
         .studio-table th, .studio-table td {
             text-align: left;
-            padding: 0.55rem 0.75rem;
+            padding: 0.5rem 0.75rem;
             border-bottom: 1px solid rgba(148, 163, 184, 0.15);
         }
         .studio-table th {
@@ -161,14 +252,15 @@ def render_page_header(
     status_label: str = "Foundation Ready",
     status_kind: str = "neutral",
 ) -> None:
-    """Render a consistent header with an inline status pill."""
-    col_title, col_badge = st.columns([4, 1])
+    """Render a compact, crisp header with a non-clipping status badge."""
+    col_title, col_badge = st.columns([3.5, 1.5])
     with col_title:
         st.title(title)
-        st.caption(subtitle)
+        if subtitle:
+            st.caption(subtitle)
     with col_badge:
         st.markdown(
-            f"<div style='text-align:right; padding-top:0.8rem;'>{badge_html(status_label, status_kind)}</div>",
+            f"<div style='text-align:right; padding-top:0.4rem;'>{badge_html(status_label, status_kind)}</div>",
             unsafe_allow_html=True,
         )
     st.divider()

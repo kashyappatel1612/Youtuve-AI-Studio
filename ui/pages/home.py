@@ -1,4 +1,4 @@
-"""Home dashboard: prioritized 'Needs your action' queue, status tabs (Idea/In production/Ready/Published), New video & Archive."""
+"""Home screen: prioritized 'Needs your action' rows + 4-column board (Idea, In production, Ready, Published)."""
 
 from __future__ import annotations
 
@@ -12,86 +12,68 @@ from core import database as db
 from core.validators import FOCUS_CATEGORIES, SCRIPT_FORMATS
 from core.workflow_view import (
     HOME_BUCKETS,
-    WORKSPACE_STEPS,
     get_action_item_for_video,
-    get_four_approval_checks,
     get_home_bucket,
-    get_workspace_step_states,
     is_short_video,
     stage_to_workspace_step,
 )
 from services.project_service import create_topic_project, submit_for_approval
-from ui.layout import badge_html, render_empty_state, render_friendly_error
+from ui.layout import render_empty_state, render_friendly_error
 
 
-def _open_legacy_page(idea_id: int, page_name: str) -> None:
+def _open_workspace(idea_id: int, step_key: str) -> None:
+    """Jump straight into the 8-step Video Workspace at `step_key`."""
     st.session_state["selected_project_id"] = int(idea_id)
-    st.session_state["active_tool_page"] = page_name
-    st.session_state["pending_nav_page"] = page_name
+    st.session_state["workspace_step"] = step_key
+    st.session_state["pending_nav_page"] = "Videos"
+    st.session_state.pop("active_tool_page", None)
     st.rerun()
-
-
-def _format_step_dots(db_path: Path, idea: dict[str, Any]) -> str:
-    states = get_workspace_step_states(db_path, idea)
-    symbol = {"done": "●", "current": "◉", "redo": "↻", "issue": "!", "locked": "○"}
-    parts = [f"{symbol.get(s.status, '○')} {s.key}" for s in states]
-    return " · ".join(parts)
-
-
-def _format_approval_summary(db_path: Path, idea: dict[str, Any]) -> str:
-    checks = get_four_approval_checks(db_path, idea)
-    def _mark(ok: bool) -> str:
-        return "✓" if ok else "○"
-    return (
-        f"Topic {_mark(checks['topic']['approved'])} · "
-        f"Script {_mark(checks['script']['approved'])} · "
-        f"Preview {_mark(checks['preview']['approved'])} · "
-        f"Publish {_mark(checks['publishing']['approved'])}"
-    )
 
 
 def _render_new_video_panel(config: AppConfig) -> None:
     with st.container(border=True):
-        st.subheader("Create a new video")
-        st.caption("Save a new idea right here, or jump to AI topic research to discover ideas.")
+        st.subheader("New video")
         with st.form("home_new_video_form", clear_on_submit=True):
-            c1, c2 = st.columns([2, 1])
+            c1, c2, c3 = st.columns([2.2, 1.1, 1.1])
             with c1:
                 title = st.text_input(
-                    "Video title or working idea *",
+                    "Title or working idea *",
                     placeholder="e.g., 3 AI coding shortcuts that save 2 hours a day",
                 )
             with c2:
-                fmt = st.selectbox("Video format", options=list(SCRIPT_FORMATS), index=0)
-
-            c3, c4 = st.columns(2)
+                fmt = st.selectbox("Format", options=list(SCRIPT_FORMATS), index=0)
             with c3:
                 category = st.selectbox("Category", options=list(FOCUS_CATEGORIES), index=0)
-            with c4:
+
+            with st.expander("Advanced options", expanded=False):
                 audience = st.text_input(
-                    "Audience (optional)",
+                    "Audience",
                     value=db.get_preference(config.db_path, "default_target_audience", "Students and creators"),
                 )
+                notes = st.text_area(
+                    "Notes / angle",
+                    height=65,
+                    placeholder="Key points you want covered...",
+                )
+                submit_for_topic_gate = st.checkbox(
+                    "Send straight to Topic Approval",
+                    value=False,
+                )
 
-            notes = st.text_area(
-                "Angle or quick notes (optional)",
-                height=75,
-                placeholder="Key points you want this video to cover...",
-            )
-            submit_for_topic_gate = st.checkbox(
-                "Send straight to Topic Approval after saving",
-                value=True,
-            )
-
-            b1, b2 = st.columns([2, 1])
+            b1, b2, b3 = st.columns([1.4, 1.6, 2.5])
             with b1:
-                create_clicked = st.form_submit_button("Create video", type="primary")
+                create_clicked = st.form_submit_button("Create video", type="primary", use_container_width=True)
             with b2:
-                ai_research_clicked = st.form_submit_button("Or use AI Topic Finder ->")
+                ai_clicked = st.form_submit_button("AI Topic Finder", use_container_width=True)
+            with b3:
+                cancel_clicked = st.form_submit_button("Close", use_container_width=False)
 
-        if ai_research_clicked:
+        if cancel_clicked:
             st.session_state["show_new_video_box"] = False
-            st.session_state["active_tool_page"] = "Topic Research"
+            st.rerun()
+
+        if ai_clicked:
+            st.session_state["show_new_video_box"] = False
             st.session_state["pending_nav_page"] = "Topic Research"
             st.rerun()
 
@@ -108,72 +90,37 @@ def _render_new_video_panel(config: AppConfig) -> None:
             if ok and idea_id is not None:
                 if submit_for_topic_gate:
                     submit_for_approval(config.db_path, idea_id, "Topic Approval", config.ffmpeg_enabled)
-                st.session_state["selected_project_id"] = idea_id
                 st.session_state["show_new_video_box"] = False
-                st.session_state["flash_message"] = ("success", f"Created video #{idea_id}: {title}")
-                st.rerun()
+                _open_workspace(idea_id, "Topic")
             else:
                 render_friendly_error(
-                    what_happened=msg or "Could not save your new video.",
-                    how_to_fix="Enter a clear video title (at least 3 characters) and try again.",
+                    what_happened=msg or "Could not create the video.",
+                    how_to_fix="Enter a clear video title (at least 3 characters) and click Create video again.",
                 )
 
 
-def _render_video_card(config: AppConfig, idea: dict[str, Any], key_prefix: str) -> None:
-    idea_id = int(idea["id"])
-    curr_step = stage_to_workspace_step(str(idea.get("current_stage") or "Research"))
-    step_meta = next((s for s in WORKSPACE_STEPS if s["key"] == curr_step), WORKSPACE_STEPS[0])
-    target_page = step_meta["legacy_page"]
-    fmt_badge = "Short (9:16)" if is_short_video(idea) else "Long-form"
-    redo_steps = list(idea.get("redo_steps") or [])
+def _format_plain_action_text(act: dict[str, Any]) -> str:
+    """Render concise plain-language colored status text matching Home mockup."""
+    reason = str(act.get("reason") or "Needs your review")
+    badge_kind = act.get("badge_kind", "warn")
+    if badge_kind == "blocked":
+        return f":red[{reason}]"
+    return f":orange[{reason}]"
 
-    with st.container(border=True):
-        top_l, top_r = st.columns([4, 1])
-        with top_l:
-            st.markdown(f"**#{idea_id} · {idea['title']}**")
-            st.caption(f"{fmt_badge} · {idea.get('category', 'AI')} · Current step: **{step_meta['label']}**")
-        with top_r:
-            if redo_steps:
-                st.markdown(badge_html("Needs redo", "warn"), unsafe_allow_html=True)
-            else:
-                st.markdown(badge_html(idea.get("stage_status", "In Progress"), "neutral"), unsafe_allow_html=True)
 
-        st.caption(_format_approval_summary(config.db_path, idea))
-        if redo_steps:
-            st.warning(f"Edited earlier step — needs redo: **{', '.join(redo_steps)}**")
-
-        confirm_key = f"confirm_archive_{key_prefix}_{idea_id}"
-        c_open, c_arch = st.columns([3, 1])
-        with c_open:
-            if st.button(f"Open {step_meta['key']} step", type="primary", key=f"open_{key_prefix}_{idea_id}"):
-                _open_legacy_page(idea_id, target_page)
-        with c_arch:
-            if st.button("Archive", key=f"arch_btn_{key_prefix}_{idea_id}"):
-                st.session_state[confirm_key] = True
-
-        if st.session_state.get(confirm_key):
-            st.warning(f"Archive **#{idea_id} {idea['title']}**? Nothing is deleted permanently; you can restore it later.")
-            y_col, n_col = st.columns(2)
-            with y_col:
-                if st.button("Yes, archive video", type="primary", key=f"arch_yes_{key_prefix}_{idea_id}"):
-                    db.archive_video_idea(config.db_path, idea_id)
-                    st.session_state.pop(confirm_key, None)
-                    st.session_state["flash_message"] = ("success", f"Archived video #{idea_id}. You can restore it anytime below.")
-                    st.rerun()
-            with n_col:
-                if st.button("Cancel", key=f"arch_no_{key_prefix}_{idea_id}"):
-                    st.session_state.pop(confirm_key, None)
-                    st.rerun()
+def _clean_cta_label(act: dict[str, Any]) -> str:
+    label = str(act.get("cta_label") or "Open")
+    if "approve" in label.lower() or "review" in label.lower():
+        return "Review now"
+    return label
 
 
 def render(config: AppConfig) -> None:
-    """Render the video-first Home screen: Needs your action -> 4 status groups -> Archive."""
-    h_left, h_right = st.columns([4, 1])
+    """Render the clean Home layout matching the video-first reference design."""
+    h_left, h_right = st.columns([4.5, 1.1])
     with h_left:
         st.title("Home")
-        st.caption("See what needs your decision right now and where every video stands.")
     with h_right:
-        st.write("")
         if st.button("+ New video", type="primary", use_container_width=True, key="home_new_video_toggle"):
             st.session_state["show_new_video_box"] = not st.session_state.get("show_new_video_box", False)
 
@@ -192,44 +139,42 @@ def render(config: AppConfig) -> None:
             action_rows.append((vid, act))
     action_rows.sort(key=lambda pair: (pair[1]["priority"], -int(pair[0]["id"])))
 
-    st.subheader(f"Needs your action ({len(action_rows)})")
+    st.subheader("Needs your action")
     if not active_videos:
         render_empty_state(
             "No videos yet",
-            "Click **+ New video** at the top right to add your first video idea.",
+            "Click **+ New video** at the top right to create your first video.",
         )
     elif not action_rows:
-        st.success("All caught up — no approvals or fixes are waiting on you right now.")
+        st.caption("Nothing waiting on you right now.")
     else:
         for vid, act in action_rows:
             with st.container(border=True):
-                a_left, a_right = st.columns([4, 1])
-                with a_left:
-                    fmt_lbl = "Short" if is_short_video(vid) else "Long-form"
-                    st.markdown(f"**#{vid['id']} · {vid['title']}** `{fmt_lbl}`")
-                    st.markdown(f"{badge_html(act['reason'], act['badge_kind'])}", unsafe_allow_html=True)
-                    st.caption(f"Steps: {_format_step_dots(config.db_path, vid)}")
-                    st.caption(f"Approvals: {_format_approval_summary(config.db_path, vid)}")
-                with a_right:
-                    st.write("")
+                c_title, c_status, c_btn = st.columns([2.2, 3.0, 1.3], vertical_alignment="center")
+                with c_title:
+                    st.markdown(f"**{vid['title']}**")
+                with c_status:
+                    st.markdown(_format_plain_action_text(act))
+                with c_btn:
                     if st.button(
-                        act["cta_label"],
+                        _clean_cta_label(act),
                         type="primary",
                         use_container_width=True,
                         key=f"act_cta_{vid['id']}_{act['step_key']}",
                     ):
-                        _open_legacy_page(vid["id"], act["legacy_page"])
+                        _open_workspace(int(vid["id"]), act["step_key"])
 
-    st.divider()
-
-    # 2. ALL VIDEOS GROUPED BY STATUS
-    st.subheader("All videos")
-    search_q = st.text_input(
-        "Search videos",
-        placeholder="Filter by title or category...",
-        label_visibility="collapsed",
-        key="home_video_search",
-    ).strip().lower()
+    # 2. ALL VIDEOS IN 4 STATUS COLUMNS
+    av_left, av_right = st.columns([3.8, 1.7], vertical_alignment="bottom")
+    with av_left:
+        st.subheader("All videos")
+    with av_right:
+        search_q = st.text_input(
+            "Filter videos",
+            placeholder="Search title...",
+            label_visibility="collapsed",
+            key="home_video_search",
+        ).strip().lower()
 
     filtered_active = [
         v
@@ -243,36 +188,41 @@ def render(config: AppConfig) -> None:
     for vid in filtered_active:
         buckets[get_home_bucket(config.db_path, vid)].append(vid)
 
-    tab_labels = [f"{b} ({len(buckets[b])})" for b in HOME_BUCKETS]
-    tabs = st.tabs(tab_labels)
-    empty_hints = {
-        "Idea": "Click **+ New video** above to create a new idea or run AI Topic Finder.",
-        "In production": "Approve a topic in **Idea** to start script, voiceover, video, thumbnail & SEO.",
-        "Ready": "Approve a video in **Approval** so it is ready to upload to YouTube.",
-        "Published": "Once you upload a ready video to YouTube, it appears here with performance tracking.",
-    }
-    for idx, bucket_name in enumerate(HOME_BUCKETS):
-        with tabs[idx]:
-            items = buckets[bucket_name]
+    board_cols = st.columns(4)
+    for col_idx, bucket_name in enumerate(HOME_BUCKETS):
+        items = buckets[bucket_name]
+        with board_cols[col_idx]:
+            st.caption(f"{bucket_name} ({len(items)})")
             if not items:
-                render_empty_state(f"No videos in {bucket_name}", empty_hints[bucket_name])
-            else:
-                cols = st.columns(2)
-                for c_idx, vid in enumerate(items):
-                    with cols[c_idx % 2]:
-                        _render_video_card(config, vid, key_prefix=f"tab_{bucket_name}")
+                with st.container(border=True):
+                    st.caption("Empty")
+                continue
+            for vid in items:
+                idea_id = int(vid["id"])
+                redo_steps = list(vid.get("redo_steps") or [])
+                curr_step = redo_steps[0] if redo_steps else stage_to_workspace_step(str(vid.get("current_stage") or "Research"))
+                with st.container(border=True):
+                    st.markdown(f"**{vid['title']}**")
+                    if redo_steps:
+                        st.caption(f":orange[Needs redo: {redo_steps[0]}]")
+                    elif is_short_video(vid):
+                        st.caption("Short")
+                    if st.button(
+                        "Open video",
+                        use_container_width=True,
+                        key=f"board_open_{bucket_name}_{idea_id}",
+                    ):
+                        _open_workspace(idea_id, curr_step)
 
-    # 3. ARCHIVED VIDEOS (SOFT ARCHIVE WITH RESTORE)
     if archived_videos:
-        st.divider()
-        with st.expander(f"Archived videos ({len(archived_videos)})", expanded=False):
-            st.caption("Archived videos are hidden from your active lists. Restore any video whenever you want it back.")
-            for vid in archived_videos:
-                ar_l, ar_r = st.columns([4, 1])
-                with ar_l:
-                    st.write(f"**#{vid['id']} · {vid['title']}** ({vid.get('category', 'AI')})")
-                with ar_r:
-                    if st.button("Restore", key=f"restore_vid_{vid['id']}"):
-                        db.restore_video_idea(config.db_path, vid["id"])
-                        st.session_state["flash_message"] = ("success", f"Restored video #{vid['id']}.")
+        with st.expander(f"Archived ({len(archived_videos)})", expanded=False):
+            for av in archived_videos:
+                aid = int(av["id"])
+                a1, a2 = st.columns([4, 1], vertical_alignment="center")
+                with a1:
+                    st.markdown(f"**#{aid} · {av['title']}** · `{av.get('current_stage', 'Research')}`")
+                with a2:
+                    if st.button("Restore", key=f"restore_{aid}", use_container_width=True):
+                        db.restore_video_idea(config.db_path, aid)
+                        st.session_state["flash_message"] = ("success", f"Restored video #{aid}: {av['title']}.")
                         st.rerun()

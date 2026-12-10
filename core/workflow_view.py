@@ -114,11 +114,14 @@ def get_workspace_step_states(db_path: Path, idea: dict[str, Any]) -> list[StepS
     }
 
     has_issue = stage_status in {"Failed", "Blocked", "Changes Requested"}
+    is_published = norm_stage == "Analytics" or (db.has_completed_youtube_upload(db_path, int(idea["id"])) is not None)
     states: list[StepState] = []
     for idx, step in enumerate(WORKSPACE_STEPS):
         key = step["key"]
         if key.lower() in redo_set:
             st_val = "redo"
+        elif is_published and not redo_set:
+            st_val = "done"
         elif idx == current_step_idx:
             st_val = "issue" if has_issue else "current"
         elif idx < current_step_idx:

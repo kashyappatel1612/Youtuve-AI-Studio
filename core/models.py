@@ -5,13 +5,84 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
+import os
+from pathlib import Path
+
 from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
+
+from config.settings import BASE_DIR
 
 
 def utc_now() -> datetime:
     """Return current UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+def to_project_relative(value: str | None) -> str | None:
+    """Return `value` relative to the project folder when it lives inside it, else unchanged."""
+    if not value:
+        return value
+    path = Path(value)
+    if not path.is_absolute():
+        return Path(value).as_posix()
+    for base in (BASE_DIR, BASE_DIR.resolve()):
+        try:
+            return path.relative_to(base).as_posix()
+        except ValueError:
+            pass
+    # Windows paths are case-insensitive: compare normalized forms as a last resort.
+    norm_path = os.path.normcase(os.path.normpath(str(path)))
+    norm_base = os.path.normcase(os.path.normpath(str(BASE_DIR))).rstrip("\\/") + os.sep
+    if norm_path.startswith(norm_base):
+        tail = os.path.normpath(str(path))[len(norm_base):]
+        return tail.replace("\\", "/")
+    return value
+
+
+def heal_moved_project_path(value: str | None) -> str | None:
+    """Map an absolute path saved under an older project location to a project-relative one.
+
+    Example: `C:\\old\\YouTube-AI-Studio\\content\\x.png` becomes `content/x.png` when that file
+    exists in the current project folder.
+    """
+    if not value:
+        return value
+    rel = to_project_relative(value)
+    if rel != value:
+        return rel
+    unified = value.replace("\\", "/")
+    for marker in ("/content/", "/data/"):
+        idx = unified.rfind(marker)
+        if idx >= 0:
+            tail = unified[idx + 1 :]
+            if (BASE_DIR / tail).exists():
+                return tail
+    return value
+
+
+def to_project_absolute(value: str | None) -> str | None:
+    """Turn a stored project-relative path back into an absolute path for the current folder."""
+    if not value:
+        return value
+    path = Path(value)
+    if path.is_absolute():
+        return value
+    return str(BASE_DIR / path)
+
+
+class ProjectPath(TypeDecorator):
+    """File path column stored relative to the project folder, so moving the folder keeps links working."""
+
+    impl = String
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):  # type: ignore[override]
+        return to_project_relative(value)
+
+    def process_result_value(self, value, dialect):  # type: ignore[override]
+        return to_project_absolute(value)
 
 
 class Base(DeclarativeBase):
@@ -168,8 +239,8 @@ class Voiceover(Base):
     pitch: Mapped[str] = mapped_column(String(20), nullable=False, default="+0Hz")
     pronunciation_map_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     direction_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    audio_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
-    subtitle_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    audio_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
+    subtitle_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="Pending")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
@@ -190,7 +261,7 @@ class MediaAsset(Base):
         ForeignKey("video_ideas.id", ondelete="CASCADE"), nullable=True, index=True
     )
     asset_type: Mapped[str] = mapped_column(String(30), nullable=False, default="image")
-    file_path: Mapped[str] = mapped_column(String(350), nullable=False)
+    file_path: Mapped[str] = mapped_column(ProjectPath(350), nullable=False)
     scene_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
     license_status: Mapped[str] = mapped_column(String(60), nullable=False, default="Original Creation")
     license_source: Mapped[str] = mapped_column(String(250), nullable=False, default="")
@@ -222,14 +293,14 @@ class GeneratedVideo(Base):
     aspect_ratio: Mapped[str] = mapped_column(String(20), nullable=False, default="16:9")
     resolution: Mapped[str] = mapped_column(String(30), nullable=False, default="1280x720")
     transition_style: Mapped[str] = mapped_column(String(40), nullable=False, default="fade")
-    background_music_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    background_music_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
     music_volume: Mapped[float] = mapped_column(Float, nullable=False, default=0.15)
-    subtitle_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
-    preview_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    subtitle_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
+    preview_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
     preview_approved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
     production_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    output_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    output_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
     engine: Mapped[str] = mapped_column(String(50), nullable=False, default="FFmpeg")
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="Disabled (Policy)")
     policy_blocked_reason: Mapped[str] = mapped_column(
@@ -264,7 +335,7 @@ class Thumbnail(Base):
     subtitle_text: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     theme_palette: Mapped[str] = mapped_column(String(60), nullable=False, default="Midnight Indigo & Amber")
     brand_name: Mapped[str] = mapped_column(String(80), nullable=False, default="YouTube AI Studio")
-    image_path: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    image_path: Mapped[str] = mapped_column(ProjectPath(300), nullable=False, default="")
     width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     is_selected: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

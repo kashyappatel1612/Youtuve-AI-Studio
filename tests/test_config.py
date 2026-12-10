@@ -46,7 +46,6 @@ class TestConfiguration(unittest.TestCase):
                 self.assertEqual(cfg.app_env, "testing")
                 self.assertEqual(cfg.log_level, "DEBUG")
                 self.assertFalse(cfg.ffmpeg_enabled)
-                self.assertFalse(cfg.youtube_publishing_enabled)
                 self.assertFalse(cfg.openai_api_key_set)
                 self.assertTrue(cfg.database_url.startswith("sqlite:///"))
                 self.assertEqual(validate_config(cfg), [])

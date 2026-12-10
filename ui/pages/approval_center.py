@@ -83,7 +83,8 @@ def render(config: AppConfig) -> None:
                 gate_queue.append((proj, proj["current_stage"], None))
 
     # Surface existing projects outside approval gates that still lack required upstream gates.
-    need_script_gate = _is_script_approval_required(config.db_path, config.hybrid_require_script_approval)
+    # Use the saved Settings preference (same rule the workflow enforces when advancing stages).
+    need_script_gate = _is_script_approval_required(config.db_path)
     upstream_needed: list[tuple[dict[str, object], str]] = []
     for proj in projects:
         topic_ok, _ = db.has_stage_approval(config.db_path, proj["id"], ("Topic Approval",))
@@ -92,7 +93,6 @@ def render(config: AppConfig) -> None:
             upstream_needed.append((proj, "Topic Approval"))
         elif (
             need_script_gate
-            and not is_shorts_project(proj)
             and topic_ok
             and not script_ok
             and proj.get("script_draft")

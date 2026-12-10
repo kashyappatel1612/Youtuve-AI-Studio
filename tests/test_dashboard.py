@@ -48,9 +48,13 @@ class TestStreamlitDashboard(unittest.TestCase):
                     self.assertEqual(len(options), 5)
 
                     for option in options:
-                        radio.set_value(option).run()
-                        self.assertFalse(at.exception, msg=f"Page '{option}' raised exception: {at.exception}")
-                        self.assertFalse(at.error, msg=f"Page '{option}' triggered error boundary: {at.error}")
+                        # Fresh AppTest per page: AppTest fails to read state of widgets that
+                        # disappear between reruns (e.g. the Home search box), which is a test-harness quirk.
+                        page_at = AppTest.from_file(APP_PATH, default_timeout=30)
+                        page_at.session_state["pending_nav_page"] = option
+                        page_at.run()
+                        self.assertFalse(page_at.exception, msg=f"Page '{option}' raised exception: {page_at.exception}")
+                        self.assertFalse(page_at.error, msg=f"Page '{option}' triggered error boundary: {page_at.error}")
 
                     from ui.layout import LEGACY_TOOL_PAGES
                     for tool_page in LEGACY_TOOL_PAGES:

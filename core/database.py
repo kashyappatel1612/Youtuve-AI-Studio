@@ -38,13 +38,14 @@ from core.models import (
     VideoIdea,
     Voiceover,
     WeeklyContentPlan,
+    heal_moved_project_path,
     utc_now,
 )
 from core.workflow import normalize_stage_name
 
 logger = get_logger("database")
 
-CURRENT_SCHEMA_VERSION = "004_ui_redesign_state"
+CURRENT_SCHEMA_VERSION = "005_relative_file_paths"
 _ENGINE_CACHE: dict[str, Engine] = {}
 _SESSION_CACHE: dict[str, sessionmaker[Session]] = {}
 _VERIFIED_SCHEMAS: set[tuple[str, str]] = set()
@@ -234,6 +235,7 @@ def _record_schema_migrations(engine: Engine) -> None:
         ("002_hybrid_automation_schema", "Add WAL mode, queue, schedule rules, QA, approval snapshots, and analytics index"),
         ("003_shorts_optimization_and_monitoring", "Add Shorts optimization breakdown, audience/hook metadata, and Shorts analytics snapshot fields"),
         ("004_ui_redesign_state", "Add soft archive, persistent Needs-redo tracking, and SQLite step drafts"),
+        ("005_relative_file_paths", "Store media/voiceover/video/thumbnail file paths relative to the project folder"),
     )
     with engine.begin() as conn:
         conn.execute(
@@ -264,12 +266,46 @@ def _record_schema_migrations(engine: Engine) -> None:
                 )
 
 
+_PATH_COLUMNS: dict[str, tuple[str, ...]] = {
+    "media_assets": ("file_path",),
+    "voiceovers": ("audio_path", "subtitle_path"),
+    "generated_videos": ("background_music_path", "subtitle_path", "preview_path", "output_path"),
+    "thumbnails": ("image_path",),
+}
+
+
+def _relativize_stored_paths(engine: Engine) -> int:
+    """Rewrite absolute file paths inside the project folder as project-relative paths (idempotent)."""
+    changed = 0
+    with engine.begin() as conn:
+        for table_name, columns in _PATH_COLUMNS.items():
+            existing = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()}
+            for col in columns:
+                if col not in existing:
+                    continue
+                rows = conn.execute(
+                    text(f"SELECT id, {col} FROM {table_name} WHERE {col} IS NOT NULL AND {col} != ''")
+                ).fetchall()
+                for row_id, raw in rows:
+                    new_val = heal_moved_project_path(raw)
+                    if new_val != raw:
+                        conn.execute(
+                            text(f"UPDATE {table_name} SET {col} = :v WHERE id = :i"),
+                            {"v": new_val, "i": row_id},
+                        )
+                        changed += 1
+    if changed:
+        logger.info("Converted stored file paths to project-relative", extra={"context": {"rows": changed}})
+    return changed
+
+
 def init_db(db_path: Path) -> None:
     """Create all SQLAlchemy tables and apply lightweight versioned migrations."""
     try:
         engine = get_engine(db_path)
         Base.metadata.create_all(bind=engine)
         _ensure_sqlite_columns(engine)
+        _relativize_stored_paths(engine)
         _record_schema_migrations(engine)
         _VERIFIED_SCHEMAS.add((str(db_path.resolve()), CURRENT_SCHEMA_VERSION))
         logger.info(

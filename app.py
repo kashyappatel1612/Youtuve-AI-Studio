@@ -43,61 +43,20 @@ from ui.pages import (
     thumbnail_studio,
     topic_research,
     video_production,
+    videos,
     voiceover_studio,
     youtube_publishing,
 )
 from core.workflow_view import WORKSPACE_STEPS, get_four_approval_checks, get_workspace_step_states, stage_to_workspace_step
 
 def _render_stage1_videos_hub(config: AppConfig) -> None:
-    """Stage-1 transitional Videos hub bridging to existing tool screens until Stage 2 builds step files."""
-    st.title("Videos Workspace")
-    st.caption("Pick a video and jump to any of its 8 steps. (Dedicated per-step views arrive in Stage 2.)")
-    active_list = list_video_ideas(config.db_path)
-    if not active_list:
-        st.info("No active videos yet. Head to **Home** and click **+ New video** to get started.")
-        if st.button("Go to Home", type="primary", key="vh_go_home"):
-            st.session_state["pending_nav_page"] = "Home"
-            st.rerun()
-        return
-
-    selected_id = st.session_state.get("selected_project_id")
-    default_idx = next((i for i, p in enumerate(active_list) if p["id"] == selected_id), 0)
-    labels = [f"#{p['id']} — {p['title']} [{stage_to_workspace_step(p['current_stage'])}]" for p in active_list]
-    chosen_lbl = st.selectbox("Select video", options=labels, index=default_idx, key="vh_select_video")
-    proj = active_list[labels.index(chosen_lbl)]
-    st.session_state["selected_project_id"] = proj["id"]
-
-    states = get_workspace_step_states(config.db_path, proj)
-    render_workspace_stepper(states)
-
-    checks = get_four_approval_checks(config.db_path, proj)
-    st.caption(
-        "Approval checks — "
-        + " | ".join(
-            f"{v['label']} ({v['step']}): {'Approved' if v['approved'] else v['decision']}"
-            for v in checks.values()
-        )
-    )
-
-    st.subheader("Open a step")
-    cols = st.columns(4)
-    for idx, step in enumerate(WORKSPACE_STEPS):
-        with cols[idx % 4]:
-            st.write(f"**{step['label']}**")
-            if step["key"] == "Topic":
-                st.caption("Includes Topic Approval")
-            elif step["key"] == "Script":
-                st.caption("Includes Script Approval")
-            elif step["key"] == "Approval":
-                st.caption("Preview + Publishing Approval")
-            if st.button(f"Open {step['key']}", key=f"vh_open_{proj['id']}_{step['key']}", use_container_width=True):
-                st.session_state["active_tool_page"] = step["legacy_page"]
-                st.rerun()
+    """Delegate Videos route to the Stage 2 modular 8-step workspace."""
+    videos.render(config)
 
 
 PAGE_REGISTRY: dict[str, Callable[[AppConfig], None]] = {
     "Home": home.render,
-    "Videos": _render_stage1_videos_hub,
+    "Videos": videos.render,
     "Calendar": content_calendar.render,
     "Analytics": analytics.render,
     "Settings": settings.render,
@@ -128,39 +87,27 @@ def bootstrap_runtime(_schema_version: str = CURRENT_SCHEMA_VERSION) -> AppConfi
 
 
 def render_sidebar(config: AppConfig) -> str:
-    """Render clean 5-item sidebar navigation and plain-language studio status."""
+    """Render clean 5-item sidebar navigation matching the reference design."""
     with st.sidebar:
-        st.title("🎬 YouTube AI Studio")
-        st.caption("Approval-gated local video studio")
+        st.markdown("### AI Studio")
+        st.write("")
 
-        labels = [f"{icon} {name}" for name, icon in PAGE_DEFINITIONS]
-        selected_label = st.radio(
+        labels = [name for name, _ in PAGE_DEFINITIONS]
+        selected_page = st.radio(
             "Navigation",
             options=labels,
             label_visibility="collapsed",
             key="nav_page_radio",
         )
-        selected_page = selected_label.split(" ", 1)[1]
 
-        st.divider()
-        ffmpeg_status = get_ffmpeg_status(config)
+        st.markdown("<div style='height: 18vh;'></div>", unsafe_allow_html=True)
         yt_auth = get_auth_status(config)
-        yt_label = (
-            "Connected"
-            if yt_auth["authenticated"]
-            else ("Ready to connect" if yt_auth["client_secrets_found"] else "Not connected")
-        )
-        render_label = (
-            f"Ready ({ffmpeg_status.selected_backend})"
-            if ffmpeg_status.available and ffmpeg_status.selected_backend
-            else ("Ready" if ffmpeg_status.available else "Export fallback")
-        )
-        active_count = len(list_video_ideas(config.db_path))
-        st.caption("**Studio Status**")
-        st.caption(f"• Active videos: {active_count}")
-        st.caption(f"• Video engine: {render_label}")
-        st.caption(f"• YouTube: {yt_label}")
-        st.caption(f"• AI writer: {config.ai_provider.title()}")
+        if yt_auth["authenticated"]:
+            st.caption(":green[YouTube connected]")
+        elif yt_auth["client_secrets_found"]:
+            st.caption(":orange[YouTube ready to connect]")
+        else:
+            st.caption(":orange[YouTube not connected]")
 
     return selected_page
 
@@ -190,20 +137,14 @@ def main() -> None:
     if pending_page:
         if pending_page in LEGACY_TOOL_PAGES:
             st.session_state["active_tool_page"] = pending_page
-            videos_label = next(
-                (f"{icon} {name}" for name, icon in PAGE_DEFINITIONS if name == "Videos"),
-                None,
-            )
-            if videos_label:
-                st.session_state["nav_page_radio"] = videos_label
+            st.session_state["nav_page_radio"] = "Videos"
         else:
             st.session_state.pop("active_tool_page", None)
-            matching_label = next(
-                (f"{icon} {name}" for name, icon in PAGE_DEFINITIONS if name == pending_page),
-                None,
-            )
-            if matching_label:
-                st.session_state["nav_page_radio"] = matching_label
+            if any(name == pending_page for name, _ in PAGE_DEFINITIONS):
+                st.session_state["nav_page_radio"] = pending_page
+        # A programmatic jump is not a manual sidebar click: don't let the check below
+        # clear the tool page we just opened.
+        st.session_state["_last_nav_radio"] = st.session_state.get("nav_page_radio")
 
     prev_nav = st.session_state.get("_last_nav_radio")
     selected_page = render_sidebar(config)
@@ -234,14 +175,14 @@ def main() -> None:
         st.toast(t_text, icon=t_icon)
 
     if active_tool:
-        nav_b1, nav_b2 = st.columns([1, 4])
+        nav_b1, nav_b2 = st.columns([1.2, 4])
         with nav_b1:
             if st.button("<- Back to Home", key="legacy_back_home"):
                 st.session_state.pop("active_tool_page", None)
                 st.session_state["pending_nav_page"] = "Home"
                 st.rerun()
         with nav_b2:
-            if st.button("All 8 steps for this video", key="legacy_to_hub"):
+            if st.button("Back to Video Workspace", key="legacy_to_hub"):
                 st.session_state.pop("active_tool_page", None)
                 st.rerun()
 

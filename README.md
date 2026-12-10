@@ -123,7 +123,7 @@ Automatically turn Voiceover MP3 + SRT + Script into an assembled `content/draft
 
 1. **Configure `.env` options**:
    - `VISUAL_MODE=hybrid` (`ai_image | stock | hybrid | manual`):
-     - `ai_image`: Generates 16:9 images via `GEMINI_API_KEY` + `GEMINI_IMAGE_MODEL` (`imagen-3.0-generate-002`).
+     - `ai_image`: Generates 16:9 images via `GEMINI_API_KEY` + `GEMINI_IMAGE_MODEL` (default `gemini-3.1-flash-image`, "Nano Banana 2"; Imagen models are retired).
      - `stock`: Searches **Pexels** (`PEXELS_API_KEY`) and **Pixabay** (`PIXABAY_API_KEY`) for stock video clips and photos.
      - `hybrid`: Tries stock clips/photos first, falls back to AI images (and styled Studio scene cards if API keys are missing).
      - `manual`: Keeps the manual asset upload workflow without auto-generating visuals.
