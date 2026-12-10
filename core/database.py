@@ -44,8 +44,10 @@ from core.workflow import normalize_stage_name
 
 logger = get_logger("database")
 
+CURRENT_SCHEMA_VERSION = "004_ui_redesign_state"
 _ENGINE_CACHE: dict[str, Engine] = {}
 _SESSION_CACHE: dict[str, sessionmaker[Session]] = {}
+_VERIFIED_SCHEMAS: set[tuple[str, str]] = set()
 
 _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
     "video_ideas": {
@@ -269,6 +271,7 @@ def init_db(db_path: Path) -> None:
         Base.metadata.create_all(bind=engine)
         _ensure_sqlite_columns(engine)
         _record_schema_migrations(engine)
+        _VERIFIED_SCHEMAS.add((str(db_path.resolve()), CURRENT_SCHEMA_VERSION))
         logger.info(
             "SQLAlchemy SQLite database initialized",
             extra={"context": {"db_path": str(db_path)}},
@@ -276,6 +279,30 @@ def init_db(db_path: Path) -> None:
     except SQLAlchemyError as exc:
         logger.exception("Failed to initialize SQLite database")
         raise DatabaseError(f"Failed to initialize SQLite database: {exc}") from exc
+
+
+def ensure_schema_current(db_path: Path) -> None:
+    """Fast idempotent guard ensuring hot-reloaded or swapped SQLite DBs have the latest columns."""
+    cache_key = (str(db_path.resolve()), CURRENT_SCHEMA_VERSION)
+    if cache_key in _VERIFIED_SCHEMAS:
+        return
+    try:
+        engine = get_engine(db_path)
+        with engine.connect() as conn:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(video_ideas)")).fetchall()}
+            mig_exists = conn.execute(
+                text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+            ).fetchone()
+            applied: set[str] = set()
+            if mig_exists is not None:
+                applied = {row[0] for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()}
+        required_cols = set(_MIGRATION_COLUMNS.get("video_ideas", {}).keys())
+        if required_cols.issubset(cols) and CURRENT_SCHEMA_VERSION in applied:
+            _VERIFIED_SCHEMAS.add(cache_key)
+            return
+    except SQLAlchemyError:
+        pass
+    init_db(db_path)
 
 
 def _parse_json_obj(raw_json: str | None, fallback: Any) -> Any:

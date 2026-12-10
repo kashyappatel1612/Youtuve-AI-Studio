@@ -119,6 +119,24 @@ class TestStage1FoundationAndHome(unittest.TestCase):
                 {"is_archived", "archived_at", "redo_steps_json", "step_drafts_json"}.issubset(cols)
             )
 
+    def test_ensure_schema_current_upgrades_unmigrated_db_copy(self) -> None:
+        backups = sorted((REPO_ROOT / "data" / "backups").glob("youtube_studio_pre_stage1_*.db"))
+        if not backups:
+            self.skipTest("No pre-stage1 backup present")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            copy_db = Path(tmpdir) / "legacy_pre_stage1.db"
+            shutil.copy2(backups[0], copy_db)
+            try:
+                db.ensure_schema_current(copy_db)
+                ideas = db.list_video_ideas(copy_db)
+                self.assertIsInstance(ideas, list)
+            finally:
+                url = db.get_database_url(copy_db)
+                eng = db._ENGINE_CACHE.pop(url, None)
+                db._SESSION_CACHE.pop(url, None)
+                if eng is not None:
+                    eng.dispose()
+
     def test_archive_restore_and_draft_persistence_on_db_copy(self) -> None:
         with _copy_of_real_db() as (_, db_copy):
             idea_id = db.create_video_idea(db_copy, title="Stage 1 Archive & Draft Test")

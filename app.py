@@ -7,7 +7,7 @@ from typing import Callable
 import streamlit as st
 
 from config.settings import AppConfig, ensure_runtime_dirs, load_config
-from core.database import init_db
+from core.database import CURRENT_SCHEMA_VERSION, ensure_schema_current, get_video_idea, init_db, list_video_ideas
 from core.logger import get_logger, setup_logging
 from services.capability_service import get_ffmpeg_status
 from services.scheduler_service import get_scheduler
@@ -34,7 +34,6 @@ from ui.pages import (
     voiceover_studio,
     youtube_publishing,
 )
-from core.database import get_video_idea, init_db, list_video_ideas
 from core.workflow_view import WORKSPACE_STEPS, get_four_approval_checks, get_workspace_step_states, stage_to_workspace_step
 
 def _render_stage1_videos_hub(config: AppConfig) -> None:
@@ -105,14 +104,14 @@ PAGE_REGISTRY: dict[str, Callable[[AppConfig], None]] = {
 
 
 @st.cache_resource
-def bootstrap_runtime() -> AppConfig:
-    """Initialize config, directories, logging, and SQLite schema once per process."""
+def bootstrap_runtime(_schema_version: str = CURRENT_SCHEMA_VERSION) -> AppConfig:
+    """Initialize config, directories, logging, and SQLite schema once per schema version."""
     config = load_config()
     ensure_runtime_dirs(config)
     setup_logging(config.logs_dir, config.log_level)
     init_db(config.db_path)
     get_scheduler(config, start_if_enabled=config.automation_enabled)
-    get_logger("app").info("Runtime bootstrapped (env=%s)", config.app_env)
+    get_logger("app").info("Runtime bootstrapped (env=%s, schema=%s)", config.app_env, _schema_version)
     return config
 
 
@@ -165,10 +164,11 @@ def main() -> None:
     inject_lightweight_css()
 
     try:
-        config = bootstrap_runtime()
+        config = bootstrap_runtime(CURRENT_SCHEMA_VERSION)
         if not hasattr(config, "visual_mode") or not hasattr(config, "render_backend"):
             bootstrap_runtime.clear()
-            config = load_config()
+            config = bootstrap_runtime(CURRENT_SCHEMA_VERSION)
+        ensure_schema_current(config.db_path)
     except Exception as exc:  # noqa: BLE001
         st.error("Failed to initialize YouTube AI Studio runtime.")
         st.code(str(exc))
