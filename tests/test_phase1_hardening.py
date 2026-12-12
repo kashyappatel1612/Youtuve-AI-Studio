@@ -10,7 +10,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from PIL import Image
 
 from config.settings import load_config
 from core import database as db
@@ -32,6 +31,10 @@ class TestPhase1Hardening(unittest.TestCase):
     """Verify workflow/approval integrity, DB migrations, upload guards, and analytics linking."""
 
     def setUp(self) -> None:
+        # The channel duplicate-title lookup has its own test; keep these tests' mocked API replies for the upload.
+        _title_patch = patch("services.youtube_data_service.find_same_title_on_channel", return_value=None)
+        _title_patch.start()
+        self.addCleanup(_title_patch.stop)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
         self.db_path = self.tmp / "hardening.db"

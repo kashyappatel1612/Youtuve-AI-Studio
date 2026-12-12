@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import streamlit as st
@@ -12,6 +13,8 @@ from core.validators import FOCUS_CATEGORIES, SCRIPT_FORMATS
 from services.orchestrator_service import run_automated_production_for_idea
 from services.project_service import move_project_stage
 from services.research_agent import run_topic_research
+from services.topic_similarity_service import duplicate_warning, find_similar_topics
+from services.youtube_market_service import describe_signals
 from ui.pages.workspace._common import (
     advance_to_step,
     approve_topic_and_unlock_script,
@@ -117,9 +120,12 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                             audience_hint=audience_val or "Students and creators",
                             num_ideas=1,
                             provider_override=get_preferred_ai_provider_name(config),
+                            target_format=format_val,
+                            language=str(idea.get("content_language") or ""),
+                            exclude_idea_id=idea_id,
                         )
-                        if res_ideas:
-                            cand = res_ideas[0]
+                        if res_ideas.candidates:
+                            cand = res_ideas.candidates[0]
                             db.update_video_idea_fields(
                                 config.db_path,
                                 idea_id,
@@ -131,6 +137,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                                 audience_interest_score=cand.audience_interest_score,
                                 originality_score=cand.originality_score,
                                 scoring_rationale=cand.scoring_rationale,
+                                market_signals_json=json.dumps(cand.market_signals or {}, ensure_ascii=False),
                             )
                             st.session_state["flash_message"] = ("success", "Research updated for this topic.")
                             st.rerun()
@@ -199,7 +206,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                                 move_project_stage(config.db_path, idea_id, "Topic Approval", config.ffmpeg_enabled)
                             ok_app, msg_app = approve_topic_and_unlock_script(config, idea_id, notes=reviewer_notes)
                             if ok_app:
-                                advance_to_step("Script", flash=("success", "Topic approved — opening Script."))
+                                advance_to_step("Script", flash=("success", f"Topic approved. {msg_app}"))
                             else:
                                 st.error(msg_app)
 
@@ -214,6 +221,12 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
 
                 score = idea.get("composite_score")
                 st.metric("Research Score", f"{score}/10" if score is not None else "Not scored")
+                similar = find_similar_topics(config.db_path, str(idea.get("title") or ""), exclude_id=idea_id)
+                if similar:
+                    (st.error if similar[0]["duplicate"] else st.warning)(duplicate_warning(similar))
+                signals = idea.get("market_signals") or {}
+                if signals.get("available"):
+                    st.caption(f"**YouTube data ({signals.get('fetched_at', '')[:10]}):** {describe_signals(signals)}")
                 if idea.get("search_interest_summary"):
                     st.caption(f"**Search interest:** {idea['search_interest_summary'][:240]}")
                 if idea.get("competing_videos_summary"):

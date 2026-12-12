@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import streamlit as st
 
-from core.logger import get_logger
+from core.logger import get_logger, redact_sensitive_text
 from core.workflow import WORKFLOW_STAGES, get_stage_index
 
 logger = get_logger("ui")
@@ -20,6 +20,31 @@ PAGE_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ("Settings", "⚙️"),
 )
 
+# Full sidebar, grouped: (group, internal page key, label shown). Internal keys stay stable because
+# buttons across the app jump to pages by key (e.g. "YouTube Publishing").
+SIDEBAR_SECTIONS: tuple[tuple[str, str, str], ...] = (
+    ("Studio", "Home", "Home"),
+    ("Studio", "Overview", "Overview Dashboard"),
+    ("Studio", "Videos", "Videos (workspace)"),
+    ("Create", "Topic Research", "Topic Research"),
+    ("Create", "Approval Center", "Approval Center"),
+    ("Create", "Script Studio", "Script Studio"),
+    ("Create", "Voiceover Studio", "Voice Studio"),
+    ("Create", "Video Production", "Video Production"),
+    ("Create", "Thumbnail Studio", "Thumbnail Studio"),
+    ("Create", "SEO Studio", "SEO Studio"),
+    ("Create", "Quality Audit", "Quality Audit"),
+    ("Grow", "YouTube Publishing", "Publishing Center"),
+    ("Grow", "Analytics", "YouTube Analytics"),
+    ("Grow", "Calendar", "Calendar"),
+    ("Grow", "Settings", "Settings"),
+)
+SIDEBAR_KEYS: tuple[str, ...] = tuple(key for _, key, _ in SIDEBAR_SECTIONS)
+SIDEBAR_LABELS: dict[str, str] = {key: label for _, key, label in SIDEBAR_SECTIONS}
+# Old names that other pages still use when jumping.
+PAGE_ALIASES: dict[str, str] = {"Content Calendar": "Calendar", "Voice Studio": "Voiceover Studio",
+                                "Publishing Center": "YouTube Publishing", "YouTube Analytics": "Analytics"}
+
 LEGACY_TOOL_PAGES: tuple[str, ...] = (
     "Overview",
     "Topic Research",
@@ -31,6 +56,7 @@ LEGACY_TOOL_PAGES: tuple[str, ...] = (
     "SEO Studio",
     "Approval Center",
     "YouTube Publishing",
+    "Quality Audit",
 )
 
 PAGE_NAMES: tuple[str, ...] = tuple(name for name, _ in PAGE_DEFINITIONS)
@@ -344,7 +370,7 @@ def run_with_error_boundary(render_fn: Callable[..., None], *args: Any, **kwargs
         if st.button("Try again", key="global_retry_btn"):
             st.rerun()
         with st.expander("Technical Error Details"):
-            st.code(str(exc))
+            st.code(redact_sensitive_text(str(exc)))
 
 
 def render_empty_state(title: str, next_step: str) -> None:

@@ -56,9 +56,17 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
 
             if latest_qa:
                 qa_status = str(latest_qa.get("overall_status") or "pending").upper()
-                st.caption(f"Latest QA audit: **{qa_status}**")
+                st.caption(f"Latest QA audit: **{qa_status}** · score **{float(latest_qa.get('score') or 0):.0f}/100**")
+                cats = dict((latest_qa.get("readiness_breakdown") or {}).get("categories") or {})
+                if cats:
+                    st.caption(" · ".join(f"{k} {v:.0f}" for k, v in cats.items()))
                 for b in (latest_qa.get("blocking_issues") or [])[:3]:
                     st.error(str(b))
+                recs = list((latest_qa.get("optimization_payload") or {}).get("recommendations") or [])
+                if recs:
+                    with st.expander(f"How to improve ({len(recs)})", expanded=bool(latest_qa.get("blocking_issues"))):
+                        for rec in recs[:8]:
+                            st.markdown(f"- {rec}")
 
             rev_notes = st.text_input(
                 "Review note",

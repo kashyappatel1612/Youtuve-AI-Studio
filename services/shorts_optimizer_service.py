@@ -19,6 +19,7 @@ from services.seo_service import (
     generate_local_seo_package,
     save_seo_package,
     validate_seo_quality,
+    seo_extras,
 )
 from services.video_production_service import parse_srt_cues, validate_rendered_video
 from services.web_research_service import gather_research_evidence
@@ -480,6 +481,7 @@ def optimize_shorts_seo(
             seo_hashtags=active_hashtags,
             seo_chapters="",
             title_suggestions=recommended_titles,
+            **seo_extras(generated_pkg),
         )
 
     seo_rep = validate_seo_quality(

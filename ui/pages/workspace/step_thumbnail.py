@@ -7,14 +7,18 @@ from typing import Any
 
 import streamlit as st
 
+from core.validators import safe_upload_name
 from config.settings import AppConfig
 from core import database as db
 from core.workflow import get_stage_index
 from core.workflow_view import is_short_video
+from services.auto_visuals_service import cloudflare_image_configured
+from services.content_checks_service import check_thumbnail_quality
 from services.project_service import move_project_stage
 from services.thumbnail_service import (
     BRAND_PALETTES,
     create_thumbnail_variations,
+    edit_and_recompose_thumbnail,
     load_brand_profile,
     save_brand_profile,
 )
@@ -48,7 +52,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
 
         col_l, col_r = st.columns([1.15, 1.75])
         with col_l:
-            fmt_default = "9:16 Shorts Cover" if is_short_video(idea) else "16:9 Long-form"
+            fmt_default = "9:16 Shorts" if is_short_video(idea) else "16:9 Long-form"
             palette_keys = list(BRAND_PALETTES.keys())
             cur_pal = str(drafts.get("palette") or brand.default_palette or palette_keys[0])
             if cur_pal not in palette_keys:
@@ -56,19 +60,28 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             palette_val = st.selectbox("Color theme", options=palette_keys, index=palette_keys.index(cur_pal), key=f"ws_thumb_pal_{idea_id}")
 
             use_ai = st.checkbox("Use AI headline concepts", value=bool(drafts.get("use_ai", False)), key=f"ws_thumb_ai_{idea_id}")
+            ai_image_ready = config.gemini_api_key_set or cloudflare_image_configured()
+            ai_bg = st.checkbox(
+                "AI background picture",
+                value=bool(drafts.get("ai_bg", False)),
+                disabled=not ai_image_ready,
+                help="Makes one background image with Gemini (needs billing) or Cloudflare's free image service. "
+                "Used only when you don't upload your own picture.",
+                key=f"ws_thumb_aibg_{idea_id}",
+            )
 
             with st.expander("Advanced options", expanded=False):
                 brand_name = st.text_input("Channel badge", value=str(drafts.get("brand_name") or brand.brand_name), key=f"ws_thumb_brand_{idea_id}")
                 fmt_val = st.selectbox(
                     "Thumbnail size",
-                    options=["16:9 Long-form", "9:16 Shorts Cover"],
+                    options=["16:9 Long-form", "9:16 Shorts"],
                     index=0 if fmt_default == "16:9 Long-form" else 1,
                     key=f"ws_thumb_fmt_{idea_id}",
                 )
                 up_bg = st.file_uploader("Custom background image", type=["png", "jpg", "jpeg"], key=f"ws_thumb_bg_{idea_id}")
                 bg_path = None
                 if up_bg is not None:
-                    bg_target = config.assets_dir / f"thumb_bg_{idea_id}_{up_bg.name}"
+                    bg_target = config.assets_dir / f"thumb_bg_{idea_id}_{safe_upload_name(up_bg.name)}"
                     bg_target.parent.mkdir(parents=True, exist_ok=True)
                     bg_target.write_bytes(bytes(up_bg.getbuffer()))
                     bg_path = str(bg_target)
@@ -78,7 +91,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 idea,
                 config.db_path,
                 "Thumbnail",
-                {"palette": palette_val, "use_ai": use_ai, "brand_name": brand_name},
+                {"palette": palette_val, "use_ai": use_ai, "ai_bg": ai_bg, "brand_name": brand_name},
             ):
                 st.caption(":green[Draft saved]")
 
@@ -86,19 +99,23 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 with st.spinner("Creating thumbnail variations..."):
                     try:
                         save_brand_profile(config.db_path, brand_name=brand_name, brand_tagline=brand.brand_tagline, default_palette=palette_val)
-                        create_thumbnail_variations(
+                        ok_gen, msg_gen, _ = create_thumbnail_variations(
                             config=config,
                             idea=idea,
                             format_type=fmt_val,
                             use_ai_concepts=use_ai,
                             bg_asset_path=bg_path,
                             provider_override=get_preferred_ai_provider_name(config),
+                            ai_background=ai_bg and ai_image_ready,
                         )
+                        if not ok_gen:
+                            st.error(msg_gen)
+                            return
                         invalidate_if_edited_after_approval(
                             config.db_path, idea, "Thumbnail", "Generated new thumbnail options"
                         )
                         db.clear_redo_step(config.db_path, idea_id, "Thumbnail")
-                        st.session_state["flash_message"] = ("success", "Thumbnail variations generated.")
+                        st.session_state["flash_message"] = ("warning" if "failed" in msg_gen else "success", msg_gen)
                         st.rerun()
                     except Exception as exc:  # noqa: BLE001
                         handle_step_error(exc, "Check assets directory or retry generation.", retry_key=f"ws_thumb_retry_{idea_id}")
@@ -124,9 +141,10 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 with st.container(border=True):
                     st.caption("Click **Generate thumbnails** above to create thumbnail options.")
             else:
-                t_cols = st.columns(min(len(thumbs), 3))
-                for idx, th in enumerate(thumbs[:3]):
-                    with t_cols[idx]:
+                shown = thumbs[:6]  # selected first, then newest
+                t_cols = st.columns(3)
+                for idx, th in enumerate(shown):
+                    with t_cols[idx % 3]:
                         img_p = Path(th.get("image_path") or "")
                         if img_p.exists():
                             st.image(str(img_p), use_container_width=True)
@@ -140,3 +158,58 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                         ):
                             db.select_thumbnail_variant(config.db_path, idea_id, int(th["id"]))
                             st.rerun()
+
+                if selected_thumb is not None:
+                    _render_selected_editor(config, idea, selected_thumb)
+
+
+def _render_selected_editor(config: AppConfig, idea: dict[str, Any], thumb: dict[str, Any]) -> None:
+    """Quality check of the chosen thumbnail plus a small editor to change its text and colours."""
+    idea_id = int(idea["id"])
+    comp = dict(thumb.get("composition") or {})
+    quality = check_thumbnail_quality(
+        str(thumb.get("image_path") or ""),
+        str(thumb.get("overlay_text") or ""),
+        is_short="9:16" in str(thumb.get("format_type") or ""),
+    )
+    colour = {"PASS": "green", "WARN": "orange", "FAIL": "red"}[quality.status]
+    st.caption(f":{colour}[Selected thumbnail: {quality.details}]")
+    with st.expander("Edit selected thumbnail", expanded=False):
+        e1, e2 = st.columns(2)
+        with e1:
+            headline = st.text_input("Big text (2-4 words)", value=str(thumb.get("overlay_text") or ""),
+                                     key=f"ws_thumb_ed_head_{thumb['id']}")
+            highlight = st.text_input("Word to colour", value=str(comp.get("highlight_word") or ""),
+                                      key=f"ws_thumb_ed_hl_{thumb['id']}")
+        with e2:
+            subtext = st.text_input("Small text (optional)", value=str(thumb.get("subtitle_text") or ""),
+                                    key=f"ws_thumb_ed_sub_{thumb['id']}")
+            pal_keys = list(BRAND_PALETTES.keys())
+            cur = str(thumb.get("theme_palette") or pal_keys[0])
+            palette = st.selectbox("Colours", options=pal_keys, index=pal_keys.index(cur) if cur in pal_keys else 0,
+                                   key=f"ws_thumb_ed_pal_{thumb['id']}")
+        if len(headline.split()) > 5:
+            st.caption(":orange[More than 5 words is hard to read on a phone.]")
+        if st.button("Re-render thumbnail", key=f"ws_thumb_ed_go_{thumb['id']}"):
+            if highlight and highlight.lower() not in headline.lower():
+                st.error("The coloured word must be one of the words in the big text.")
+                return
+            ok, msg = edit_and_recompose_thumbnail(
+                config,
+                thumb,
+                variant_label=str(thumb.get("variant_label") or "Edited"),
+                concept_notes=str(thumb.get("concept_notes") or ""),
+                overlay_text=headline.strip(),
+                subtitle_text=subtext.strip(),
+                badge_label=str(comp.get("badge_label") or ""),
+                theme_palette=palette,
+                layout_style=str(comp.get("layout_style") or "Impact"),
+                brand_name=str(thumb.get("brand_name") or ""),
+                bg_asset_path=str(comp.get("bg_asset_path") or "") or None,
+                highlight_word=highlight.strip(),
+            )
+            if ok:
+                invalidate_if_edited_after_approval(config.db_path, idea, "Thumbnail", "Edited the selected thumbnail")
+                st.session_state["flash_message"] = ("success", msg)
+                st.rerun()
+            st.error(msg)

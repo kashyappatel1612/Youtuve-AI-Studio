@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from config.settings import load_config, validate_config
@@ -48,7 +49,9 @@ class TestConfiguration(unittest.TestCase):
                 self.assertFalse(cfg.ffmpeg_enabled)
                 self.assertFalse(cfg.openai_api_key_set)
                 self.assertTrue(cfg.database_url.startswith("sqlite:///"))
-                self.assertEqual(validate_config(cfg), [])
+                # The project may live in OneDrive; that warning is about the machine, not this config.
+                with patch("config.settings.is_cloud_synced_path", return_value=False):
+                    self.assertEqual(validate_config(cfg), [])
             finally:
                 for key, val in saved_env.items():
                     if val is None:

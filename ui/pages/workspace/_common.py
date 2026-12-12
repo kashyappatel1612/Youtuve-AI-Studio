@@ -11,7 +11,11 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
 from core.workflow import get_stage_index, normalize_stage_name
-from services.project_service import invalidate_downstream_approvals, submit_approval_decision
+from services.project_service import (  # noqa: F401 - re-exported for the workspace steps
+    invalidate_downstream_approvals,
+    invalidate_if_edited_after_approval,
+    submit_approval_decision,
+)
 from ui.layout import render_friendly_error
 
 
@@ -65,6 +69,47 @@ def render_step_card_header(
     return clicked
 
 
+def render_production_busy_notice(config: AppConfig, idea_id: int) -> bool:
+    """Show a notice and return True while this video is being produced or rendered in the background.
+
+    The step buttons that change the script, voiceover or video are disabled meanwhile, so a second
+    run can't start on top of the first (that used to double the render time and mix up the audio).
+    """
+    from datetime import datetime, timezone
+
+    from services.job_queue_service import get_running_job_for_idea
+    from services.video_production_service import read_render_lock
+
+    job = get_running_job_for_idea(config.db_path, idea_id)
+    lock = read_render_lock(config, idea_id)
+    if job is None and lock is None:
+        return False
+    mins = None
+    started = job.get("started_at") if job else None
+    if isinstance(started, datetime):
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        mins = max(0, int((datetime.now(timezone.utc) - started).total_seconds() // 60))
+    elif lock is not None:
+        import time as _time
+
+        mins = max(0, int((_time.time() - float(lock.get("started") or _time.time())) // 60))
+    when = f" (started {mins} min ago)" if mins is not None else ""
+    what = (
+        "Automatic production is running for this video"
+        if job is not None
+        else "This video is being rendered"
+    )
+    st.info(
+        f"{what}{when}: script, voiceover, pictures, video, thumbnail and SEO are made one after another. "
+        "Buttons that would start them again are paused until it finishes. "
+        "A Short usually takes a few minutes; the finished video then appears in Approval."
+    )
+    if st.button("Check progress", key=f"ws_busy_refresh_{idea_id}"):
+        st.rerun()
+    return True
+
+
 def render_legacy_tool_shortcut(legacy_page: str, key_suffix: str) -> None:
     """Optional shortcut inside Advanced options for any legacy power-user controls."""
     if st.button(f"Open full {legacy_page} view", key=f"ws_legacy_{key_suffix}"):
@@ -81,34 +126,6 @@ def handle_step_error(exc: Exception, how_to_fix: str, retry_key: str) -> None:
         render_friendly_error(f"Unexpected error: {exc}", how_to_fix, retry_key=retry_key)
 
 
-def invalidate_if_edited_after_approval(
-    db_path: Path,
-    idea: dict[str, Any],
-    edited_stage: str,
-    reason: str,
-) -> bool:
-    """If an already-approved gate covers `edited_stage`, invalidate downstream approvals & mark redo."""
-    norm = normalize_stage_name(edited_stage)
-    idea_id = int(idea["id"])
-    topic_ok, _ = db.has_stage_approval(db_path, idea_id, ("Topic Approval",))
-    script_ok, _ = db.has_stage_approval(db_path, idea_id, ("Script Approval",))
-    pub_ok, _ = db.has_stage_approval(db_path, idea_id, ("Publishing Approval", "Final Approval"))
-    idx = get_stage_index(norm)
-
-    needs_invalidation = False
-    if idx <= get_stage_index("Topic Approval") and (topic_ok or script_ok or pub_ok or idea.get("video_preview_approved")):
-        needs_invalidation = True
-    elif idx <= get_stage_index("Script Approval") and (script_ok or pub_ok or idea.get("video_preview_approved")):
-        needs_invalidation = True
-    elif pub_ok or idea.get("video_preview_approved"):
-        needs_invalidation = True
-
-    if needs_invalidation:
-        invalidate_downstream_approvals(db_path, idea_id, from_stage=norm, reason=reason)
-        return True
-    return False
-
-
 def approve_topic_and_unlock_script(config: AppConfig, idea_id: int, notes: str = "Topic approved in workspace") -> tuple[bool, str]:
     """Explicit Topic Approval check; clears redo flag and advances stage if needed."""
     ok, msg = submit_approval_decision(
@@ -121,4 +138,9 @@ def approve_topic_and_unlock_script(config: AppConfig, idea_id: int, notes: str 
     )
     if ok:
         db.clear_redo_step(config.db_path, idea_id, "Topic")
+        # Gate 1 passed: the rest of production runs automatically up to Final Video Approval.
+        from services.scheduler_service import queue_production_after_topic_approval
+
+        _, prod_msg = queue_production_after_topic_approval(config, idea_id)
+        msg = f"{msg} {prod_msg}"
     return ok, msg

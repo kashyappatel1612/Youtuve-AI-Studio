@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -17,6 +17,7 @@ from services.ai_providers import AIProvider
 from services.job_queue_service import enqueue_job
 from services.project_service import move_project_stage
 from services.research_agent import run_topic_research
+from services.topic_similarity_service import DUPLICATE_THRESHOLD, topic_similarity
 from services.web_research_service import ResearchEvidenceBundle
 
 logger = get_logger("topic_discovery")
@@ -81,6 +82,10 @@ def discover_and_queue_topics(
         queries = [default_niche or f"Practical {chosen_category} workflows and tools"]
 
     seen_keys = _existing_dedupe_keys(config)
+    # Titles already made, planned or archived, plus ones accepted in this run: near-duplicates are skipped
+    # too ("5 AI tools for students" vs "5 Free AI Tools Every Student Needs").
+    seen_titles = [str(i.get("title") or "") for i in db.list_video_ideas(config.db_path, include_archived=True)]
+    skipped_similar = 0
     created_ids: list[int] = []
     slot_idx = 0
 
@@ -95,6 +100,7 @@ def discover_and_queue_topics(
             num_ideas=min(3, max_topics - len(created_ids) + 1),
             provider_instance=provider_instance,
             evidence_override=evidence_override,
+            target_format=target_format,
         )
         for cand in res.candidates:
             if len(created_ids) >= max_topics:
@@ -102,7 +108,11 @@ def discover_and_queue_topics(
             dkey = db.compute_dedupe_key(cand.title)
             if not dkey or dkey in seen_keys:
                 continue
+            if any(topic_similarity(cand.title, t) >= DUPLICATE_THRESHOLD for t in seen_titles):
+                skipped_similar += 1
+                continue
             seen_keys.add(dkey)
+            seen_titles.append(cand.title)
 
             slot = schedule_slots[slot_idx] if (schedule_slots and slot_idx < len(schedule_slots)) else None
             slot_idx += 1 if slot else 0
@@ -143,6 +153,7 @@ def discover_and_queue_topics(
                 target_format=slot_format,
                 schedule_rule_id=slot_rule_id,
                 target_publish_at_utc=slot_dt,
+                market_signals=cand.market_signals,
             )
             db.update_video_idea_fields(config.db_path, idea_id, intended_privacy=slot_privacy)
             move_project_stage(config.db_path, idea_id, "Topic Approval", config.ffmpeg_enabled)
@@ -163,7 +174,10 @@ def discover_and_queue_topics(
             details=f"Discovered and queued {len(created_ids)} topic(s): {created_ids}",
         )
 
-    logger.info("Topic discovery completed", extra={"context": {"created": created_ids}})
+    logger.info(
+        "Topic discovery completed",
+        extra={"context": {"created": created_ids, "skipped_similar": skipped_similar}},
+    )
     return created_ids
 
 

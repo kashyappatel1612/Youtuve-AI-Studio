@@ -80,7 +80,15 @@ def _copy_of_real_db():
         tmp = Path(tmpdir)
         db_copy = tmp / "youtube_studio_copy.db"
         if REAL_DB_PATH.exists():
-            shutil.copy2(REAL_DB_PATH, db_copy)
+            # SQLite's backup API (read-only on the source) includes rows still in the -wal file,
+            # which a plain file copy misses while the app is running.
+            src = sqlite3.connect(f"file:{REAL_DB_PATH.as_posix()}?mode=ro", uri=True)
+            dst = sqlite3.connect(db_copy)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
         db.init_db(db_copy)
         try:
             yield tmp, db_copy
@@ -309,8 +317,8 @@ class TestStage1FoundationAndHome(unittest.TestCase):
             self.assertEqual(states["Approval"], "redo")
 
     def test_home_page_and_videos_hub_render_cleanly(self) -> None:
-        from app import _render_stage1_videos_hub
         from ui.pages import home as home_page
+        from ui.pages import videos as videos_page
 
         with _copy_of_real_db() as (tmp, db_copy):
             db.create_video_idea(db_copy, title="Home Smoke Video")
@@ -327,10 +335,8 @@ class TestStage1FoundationAndHome(unittest.TestCase):
                 home_page.render(cfg)
 
                 st_stub.session_state["active_project_id"] = int(db.list_video_ideas(db_copy)[0]["id"])
-                import app as app_mod
-
-                stack.enter_context(patch.object(app_mod, "st", st_stub))
-                _render_stage1_videos_hub(cfg)
+                stack.enter_context(patch.object(videos_page, "st", st_stub))
+                videos_page.render(cfg)
 
 
 if __name__ == "__main__":

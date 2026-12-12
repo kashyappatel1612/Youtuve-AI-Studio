@@ -1,0 +1,144 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+/* Theme switching uses data-theme on <html> (set before first paint in index.html). */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* ---------- Colour tokens ----------
+   One neutral ramp (navy/charcoal), one accent (violet) with a blue partner, and four status colours.
+   Components use the semantic names (bg, surface, text, muted, border, accent...) only. */
+:root,
+[data-theme="dark"] {
+  --bg: 228 32% 6%;
+  --bg-subtle: 228 28% 8%;
+  --surface: 229 26% 10%;
+  --surface-2: 229 22% 13%;
+  --surface-3: 229 18% 17%;
+  --border: 229 18% 19%;
+  --border-strong: 229 16% 27%;
+  --text: 225 30% 96%;
+  --muted: 226 14% 66%;
+  --faint: 226 11% 47%;
+  --accent: 258 90% 66%;
+  --accent-2: 217 91% 62%;
+  --accent-fg: 0 0% 100%;
+  --accent-soft: 258 90% 66% / 0.14;
+  --success: 152 62% 48%;
+  --warning: 38 92% 56%;
+  --danger: 0 84% 63%;
+  --info: 205 90% 60%;
+  --shadow: 0 1px 0 0 hsl(0 0% 100% / 0.04) inset, 0 12px 32px -12px hsl(228 50% 2% / 0.7);
+  --ring: 258 90% 70%;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg: 228 33% 98%;
+  --bg-subtle: 228 30% 96%;
+  --surface: 0 0% 100%;
+  --surface-2: 228 30% 97%;
+  --surface-3: 228 24% 93%;
+  --border: 228 20% 89%;
+  --border-strong: 228 16% 80%;
+  --text: 230 30% 12%;
+  --muted: 228 12% 40%;
+  --faint: 228 10% 56%;
+  --accent: 258 78% 58%;
+  --accent-2: 217 85% 53%;
+  --accent-fg: 0 0% 100%;
+  --accent-soft: 258 78% 58% / 0.1;
+  --success: 152 66% 34%;
+  --warning: 32 92% 42%;
+  --danger: 0 74% 50%;
+  --info: 205 85% 45%;
+  --shadow: 0 1px 2px hsl(228 30% 20% / 0.06), 0 10px 28px -14px hsl(228 30% 20% / 0.18);
+  --ring: 258 78% 58%;
+  color-scheme: light;
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --color-bg: hsl(var(--bg));
+  --color-bg-subtle: hsl(var(--bg-subtle));
+  --color-surface: hsl(var(--surface));
+  --color-surface-2: hsl(var(--surface-2));
+  --color-surface-3: hsl(var(--surface-3));
+  --color-border: hsl(var(--border));
+  --color-border-strong: hsl(var(--border-strong));
+  --color-text: hsl(var(--text));
+  --color-muted: hsl(var(--muted));
+  --color-faint: hsl(var(--faint));
+  --color-accent: hsl(var(--accent));
+  --color-accent-2: hsl(var(--accent-2));
+  --color-accent-fg: hsl(var(--accent-fg));
+  --color-accent-soft: hsl(var(--accent-soft));
+  --color-success: hsl(var(--success));
+  --color-warning: hsl(var(--warning));
+  --color-danger: hsl(var(--danger));
+  --color-info: hsl(var(--info));
+  --color-ring: hsl(var(--ring));
+
+  /* Type scale (rem): 12 / 13 / 14 / 16 / 20 / 24 / 30 / 36 */
+  --text-2xs: 0.75rem;
+  --text-xs: 0.8125rem;
+  --text-sm: 0.875rem;
+
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1rem;
+  --radius-xl: 1.25rem;
+
+  --shadow-card: var(--shadow);
+
+  --animate-shimmer: shimmer 1.6s ease-in-out infinite;
+  --animate-fade-in: fade-in 0.35s ease-out both;
+}
+
+@keyframes shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-bg text-text antialiased;
+    font-family: var(--font-sans);
+    font-feature-settings: "cv11", "ss01";
+  }
+  ::selection { background: hsl(var(--accent) / 0.35); }
+  :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; border-radius: 6px; }
+  * { scrollbar-width: thin; scrollbar-color: hsl(var(--border-strong)) transparent; }
+}
+
+@layer utilities {
+  .text-gradient {
+    background: linear-gradient(100deg, hsl(var(--text)) 10%, hsl(var(--accent)) 55%, hsl(var(--accent-2)) 95%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .skeleton {
+    background: linear-gradient(90deg, hsl(var(--surface-2)) 0px, hsl(var(--surface-3)) 160px, hsl(var(--surface-2)) 320px);
+    background-size: 800px 100%;
+    animation: var(--animate-shimmer);
+  }
+  .card-hover { transition: border-color 0.2s, transform 0.2s, box-shadow 0.2s; }
+  .card-hover:hover { border-color: hsl(var(--border-strong)); transform: translateY(-1px); }
+}
+
+/* Respect "reduce motion": no shimmer, no transforms, near-instant transitions. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .card-hover:hover { transform: none; }
+}

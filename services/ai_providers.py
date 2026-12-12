@@ -46,6 +46,53 @@ def parse_json_response(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def _post_with_retry(
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: int,
+    label: str,
+    secret: str = "",
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """POST JSON with shared retry rules for every cloud provider.
+
+    Retries rate limits / overloads (429, 5xx) and network hiccups with backoff (honouring
+    Retry-After), and never lets the API key appear in the error message.
+    """
+
+    def _safe(err: object) -> str:
+        text_err = str(err)
+        return text_err.replace(secret, "***") if secret else text_err
+
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        is_last = attempt == max_attempts - 1
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code in _RETRYABLE_STATUS and not is_last:
+                retry_after = 0.0
+                try:
+                    retry_after = float(resp.headers.get("Retry-After") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    retry_after = 0.0
+                time.sleep(min(30.0, max(retry_after, 1.5 * (attempt + 1))))
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except requests.RequestException as exc:
+            last_exc = exc
+            if not is_last and isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise AIProviderError(f"{label} API request failed: {_safe(exc)}") from exc
+    raise AIProviderError(f"{label} API request failed: {_safe(last_exc)}")
+
+
 class AIProvider(ABC):
     """Abstract base class for pluggable local and cloud AI providers."""
 
@@ -192,20 +239,17 @@ class OpenAIProvider(AIProvider):
             payload["response_format"] = {"type": "json_object"}
 
         logger.info("Calling OpenAI provider", extra={"context": {"model": self.model_name}})
-        try:
-            resp = requests.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self._api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except requests.RequestException as exc:
-            raise AIProviderError(f"OpenAI API request failed: {exc}") from exc
+        data = _post_with_retry(
+            "https://api.openai.com/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            },
+            payload=payload,
+            timeout=self.timeout,
+            label="OpenAI",
+            secret=self._api_key,
+        )
 
         choices = data.get("choices") or []
         if not choices:
@@ -256,34 +300,17 @@ class GeminiProvider(AIProvider):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
 
         logger.info("Calling Gemini provider", extra={"context": {"model": self.model_name}})
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                resp = requests.post(
-                    url,
-                    headers={
-                        "x-goog-api-key": self._api_key,
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                    timeout=self.timeout,
-                )
-                if resp.status_code in (429, 503, 504) and attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                break
-            except requests.RequestException as exc:
-                last_exc = exc
-                if attempt < 2 and isinstance(exc, (requests.ConnectionError, requests.Timeout)):
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                safe_err = str(exc).replace(self._api_key, "***") if self._api_key else str(exc)
-                raise AIProviderError(f"Gemini API request failed: {safe_err}") from exc
-        else:
-            safe_err = str(last_exc).replace(self._api_key, "***") if self._api_key and last_exc else str(last_exc)
-            raise AIProviderError(f"Gemini API request failed: {safe_err}")
+        data = _post_with_retry(
+            url,
+            headers={
+                "x-goog-api-key": self._api_key,
+                "Content-Type": "application/json",
+            },
+            payload=payload,
+            timeout=self.timeout,
+            label="Gemini",
+            secret=self._api_key,
+        )
 
         candidates = data.get("candidates") or []
         if not candidates:

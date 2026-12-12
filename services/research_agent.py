@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from config.settings import AppConfig
 from core import database as db
@@ -13,10 +12,16 @@ from core.exceptions import AIProviderError, StudioError
 from core.logger import get_logger
 from core.validators import FOCUS_CATEGORIES, validate_non_empty_text, validate_score
 from services.ai_providers import AIProvider, get_ai_provider, parse_json_response
+from services.topic_similarity_service import (
+    DUPLICATE_THRESHOLD,
+    duplicate_warning,
+    find_similar_topics,
+)
 from services.web_research_service import (
     ResearchEvidenceBundle,
     gather_research_evidence,
 )
+from services.youtube_market_service import describe_signals, fetch_market_signals
 
 logger = get_logger("research_agent")
 
@@ -48,6 +53,12 @@ class ResearchedTopicCandidate:
     composite_score: float
     scoring_rationale: str
     references: list[dict[str, str]] = field(default_factory=list)
+    # Real YouTube search measurements for this title ({} when not fetched).
+    market_signals: dict = field(default_factory=dict)
+    # Existing videos on the same / a similar topic.
+    similar_topics: list[dict] = field(default_factory=list)
+    score_basis: str = "AI estimate only"
+    target_format: str = "Long-form (5-10m)"
 
 
 @dataclass
@@ -63,7 +74,17 @@ class ResearchRunResult:
 
 
 def _compute_composite_score(relevance: float, interest: float, originality: float) -> float:
+    """AI-only score, used when no real YouTube data is available."""
     return round((0.40 * relevance) + (0.35 * interest) + (0.25 * originality), 2)
+
+
+def _compute_market_composite(
+    relevance: float, interest: float, originality: float, demand: float, competition: float
+) -> float:
+    """Score with measured YouTube demand and competition (low competition scores higher)."""
+    return round(
+        0.30 * relevance + 0.15 * interest + 0.15 * originality + 0.25 * demand + 0.15 * (10 - competition), 2
+    )
 
 
 def _format_evidence_for_prompt(evidence: ResearchEvidenceBundle) -> str:
@@ -80,7 +101,8 @@ def _format_evidence_for_prompt(evidence: ResearchEvidenceBundle) -> str:
     if evidence.competing_videos:
         lines.append("\nCOMPETING YOUTUBE VIDEOS (from YouTube Data API):")
         for vid in evidence.competing_videos:
-            lines.append(f"- {vid['title']} by {vid['channel']} ({vid['url']})")
+            views = f", {int(vid['views']):,} views" if vid.get("views") else ""
+            lines.append(f"- {vid['title']} by {vid['channel']}{views} ({vid['url']})")
     else:
         lines.append(
             "\nCOMPETING YOUTUBE VIDEOS: Not fetched (no YouTube API key or no results). "
@@ -99,13 +121,35 @@ def run_topic_research(
     model_override: str | None = None,
     provider_instance: AIProvider | None = None,
     evidence_override: ResearchEvidenceBundle | None = None,
+    target_format: str = "Long-form (5-10m)",
+    use_youtube_data: bool | None = None,
+    language: str = "",
+    exclude_idea_id: int | None = None,
 ) -> ResearchRunResult:
-    """Execute external evidence gathering + AI topic research and scoring."""
+    """Execute external evidence gathering + AI topic research and scoring.
+
+    use_youtube_data: measure real demand/competition on YouTube for the seed and every candidate
+    (about 102 quota units each). None means "yes, unless the caller supplied its own evidence".
+    """
     clean_query = validate_non_empty_text(seed_topic, "Research topic / keyword", max_length=150)
     clean_category = category if category in FOCUS_CATEGORIES else "AI"
     count = max(1, min(int(num_ideas), 5))
+    is_short = str(target_format).startswith("Shorts")
+    if use_youtube_data is None:
+        use_youtube_data = evidence_override is None
+    yt_lang = {"Hindi": "hi", "Hinglish": "hi", "English": "en"}.get(language, "")
 
     evidence = evidence_override or gather_research_evidence(f"{clean_query} {clean_category}")
+    seed_signals: dict = {}
+    if use_youtube_data:
+        seed_signals = fetch_market_signals(config, clean_query, is_short=is_short, language=yt_lang)
+        if seed_signals.get("available") and not evidence.competing_videos:
+            evidence.competing_videos.extend(
+                {k: str(v) if k != "views" else v for k, v in vid.items() if k in {"title", "channel", "url", "views"}}
+                for vid in seed_signals.get("top_videos", [])
+            )
+        elif not seed_signals.get("available") and seed_signals.get("reason"):
+            evidence.warnings.append(seed_signals["reason"])
     provider = provider_instance or get_ai_provider(
         config,
         provider_override=provider_override,
@@ -116,8 +160,12 @@ def run_topic_research(
 - Seed Topic / Keyword: {clean_query}
 - Primary Category: {clean_category}
 - Target Audience: {audience_hint}
+- Target Format: {target_format} ({"each topic must pay off in under 60 seconds: one sharp idea, a surprising fact or a quick how-to" if is_short else "5-10 minute explainer with room for depth, examples and steps"})
+- Measured YouTube market for the seed keyword: {describe_signals(seed_signals) if seed_signals else "not measured"}
 
 {_format_evidence_for_prompt(evidence)}
+
+Prefer specific angles that existing popular videos above do NOT already cover well.
 
 Return a JSON object with key "topics" containing a list of {count} objects, each with:
 {{
@@ -214,6 +262,47 @@ Return a JSON object with key "topics" containing a list of {count} objects, eac
     if not candidates:
         raise AIProviderError("No valid topic candidates could be parsed from AI output.")
 
+    existing_ideas = db.list_video_ideas(config.db_path, include_archived=True)
+    for cand in candidates:
+        cand.target_format = target_format
+        cand.similar_topics = find_similar_topics(
+            config.db_path, cand.title, exclude_id=exclude_idea_id, existing=existing_ideas
+        )
+        notes: list[str] = []
+        if cand.similar_topics and cand.similar_topics[0]["duplicate"]:
+            # A repeat of something already made or planned is not original, whatever the AI says.
+            cand.originality_score = min(cand.originality_score, 3.0)
+            notes.append("Repeat topic: " + duplicate_warning(cand.similar_topics))
+        elif cand.similar_topics:
+            notes.append(duplicate_warning(cand.similar_topics))
+        if use_youtube_data:
+            sig = fetch_market_signals(config, cand.title, is_short=is_short, language=yt_lang)
+            cand.market_signals = sig
+            if sig.get("available") and sig.get("sample_size"):
+                cand.composite_score = _compute_market_composite(
+                    cand.relevance_score,
+                    cand.audience_interest_score,
+                    cand.originality_score,
+                    float(sig["demand_score"]),
+                    float(sig["competition_score"]),
+                )
+                cand.score_basis = "YouTube data + AI"
+                cand.search_interest_summary = (
+                    f"Measured on YouTube: {describe_signals(sig)}\n{cand.search_interest_summary}"
+                ).strip()
+            else:
+                cand.composite_score = _compute_composite_score(
+                    cand.relevance_score, cand.audience_interest_score, cand.originality_score
+                )
+                notes.append(f"YouTube data unavailable: {describe_signals(sig)}")
+        else:
+            cand.composite_score = _compute_composite_score(
+                cand.relevance_score, cand.audience_interest_score, cand.originality_score
+            )
+        if notes:
+            cand.scoring_rationale = " ".join(notes + [cand.scoring_rationale]).strip()
+    candidates.sort(key=lambda c: c.composite_score, reverse=True)
+
     logger.info(
         "Research Agent generated topic candidates",
         extra={
@@ -239,8 +328,16 @@ def save_researched_topic(
     db_path: Path,
     candidate: ResearchedTopicCandidate,
     scheduled_date: str | None = None,
+    allow_duplicate: bool = True,
+    content_language: str | None = None,
 ) -> tuple[bool, str, int | None]:
-    """Persist a researched topic candidate and its references into SQLite."""
+    """Persist a researched topic candidate and its references into SQLite.
+
+    With allow_duplicate=False a topic that matches an existing video is refused.
+    """
+    matches = find_similar_topics(db_path, candidate.title)
+    if not allow_duplicate and matches and matches[0]["similarity"] >= DUPLICATE_THRESHOLD:
+        return False, "Not saved: " + duplicate_warning(matches), None
     try:
         warnings_text = "\n".join(f"- {w}" for w in candidate.claim_warnings)
         idea_id = db.create_video_idea(
@@ -260,6 +357,9 @@ def save_researched_topic(
             composite_score=candidate.composite_score,
             scoring_rationale=candidate.scoring_rationale,
             references=candidate.references,
+            target_format=candidate.target_format,
+            market_signals=candidate.market_signals,
+            content_language=content_language,
         )
         db.log_activity(
             db_path=db_path,
@@ -273,6 +373,7 @@ def save_researched_topic(
                 }
             ),
         )
-        return True, f"Saved researched topic '{candidate.title}' (#{idea_id}) to SQLite.", idea_id
+        dup_note = f" Note: {duplicate_warning(matches)}" if matches else ""
+        return True, f"Saved researched topic '{candidate.title}' (#{idea_id}).{dup_note}", idea_id
     except StudioError as exc:
         return False, str(exc), None

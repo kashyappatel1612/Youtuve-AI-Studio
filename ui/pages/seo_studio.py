@@ -18,6 +18,7 @@ from services.seo_service import (
     generate_local_seo_package,
     save_seo_package,
     validate_seo_quality,
+    seo_extras,
 )
 from services.quality_audit_service import run_quality_audit
 from services.shorts_optimizer_service import is_shorts_project, optimize_shorts_project
@@ -69,6 +70,7 @@ def render(config: AppConfig) -> None:
                         seo_hashtags=pkg.hashtags,
                         seo_chapters=pkg.chapters,
                         title_suggestions=pkg.title_suggestions,
+                        **seo_extras(pkg),
                     )
                     st.success("AI SEO package generated and saved to SQLite.")
                     st.rerun()
@@ -88,6 +90,7 @@ def render(config: AppConfig) -> None:
                 seo_hashtags=pkg.hashtags,
                 seo_chapters=pkg.chapters,
                 title_suggestions=pkg.title_suggestions,
+                **seo_extras(pkg),
             )
             st.success("Grounded local SEO draft saved to SQLite.")
             st.rerun()
@@ -190,7 +193,7 @@ def render(config: AppConfig) -> None:
 
     # 3. Metadata Preview Before Approval
     st.divider()
-    st.subheader("3. Metadata Preview Before Final Approval")
+    st.subheader("3. Metadata Preview Before Final Video Approval")
     brand = load_brand_profile(config.db_path)
     selected_thumb = project.get("selected_thumbnail")
 
@@ -243,7 +246,7 @@ def render(config: AppConfig) -> None:
     with a2:
         can_submit_final = bool(project.get("metadata_preview_approved"))
         if st.button(
-            "Send to Publishing Approval",
+            "Send to Final Video Approval",
             disabled=not can_submit_final,
             key=f"submit_final_{project['id']}",
         ):

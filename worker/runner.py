@@ -7,6 +7,7 @@ Run via:
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import socket
 import time
@@ -15,11 +16,14 @@ from datetime import datetime, timezone
 from config.settings import AppConfig, ensure_runtime_dirs, load_config
 from core import database as db
 from core.logger import get_logger, setup_logging
+from services.maintenance_service import run_daily_maintenance
+from services.publishing_scheduler_service import enqueue_due_scheduled_publishes
 from services.scheduler_service import (
     enqueue_due_production_jobs,
     process_queued_jobs,
     weekly_content_planner_job,
 )
+from services.topic_discovery_agent import maybe_enqueue_topic_discovery
 
 logger = get_logger("worker")
 
@@ -32,25 +36,22 @@ def record_worker_heartbeat(config: AppConfig, worker_id: str) -> None:
 
 
 def run_worker_tick(config: AppConfig, worker_id: str) -> dict[str, int]:
-    """Execute one full maintenance, enqueue, and job-processing cycle."""
+    """Execute one full maintenance, enqueue, and job-processing cycle.
+
+    AUTOMATION_MODE=paused keeps the heartbeat alive but enqueues and processes nothing.
+    AUTOMATION_MODE=manual still runs jobs you queued yourself (for example a scheduled publish)
+    but does not discover topics or auto-produce videos on its own.
+    """
     record_worker_heartbeat(config, worker_id)
+    if config.automation_mode == "paused":
+        return {"enqueued_prod": 0, "completed": 0, "failed": 0}
+
+    run_daily_maintenance(config)
     weekly_content_planner_job(config, trigger_source="worker")
     enqueued_prod = enqueue_due_production_jobs(config)
-
-    # Phase 4 hooks: topic discovery & scheduled publishing (safe if modules exist)
-    try:
-        from services.publishing_scheduler_service import enqueue_due_scheduled_publishes
-
-        enqueue_due_scheduled_publishes(config)
-    except ImportError:
-        pass
-
-    try:
-        from services.topic_discovery_agent import maybe_enqueue_topic_discovery
-
+    enqueue_due_scheduled_publishes(config)
+    if config.automation_mode != "manual":
         maybe_enqueue_topic_discovery(config)
-    except ImportError:
-        pass
 
     stats = process_queued_jobs(config, worker_id=worker_id, max_jobs=5)
     return {"enqueued_prod": enqueued_prod, **stats}
@@ -66,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(config.logs_dir, config.log_level)
     db.init_db(config.db_path)
 
-    worker_id = f"{socket.gethostname()}-worker"
+    worker_id = f"{socket.gethostname()}-worker-{os.getpid()}"
     stop_requested = False
 
     def _handle_sig(_signum: int, _frame: object) -> None:

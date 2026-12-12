@@ -198,3 +198,19 @@ def validate_approval_input(gate_stage: str, decision: str, reviewer_notes: str 
         "decision": decision,
         "reviewer_notes": validate_optional_text(reviewer_notes, "Reviewer notes", max_length=2000),
     }
+
+
+def safe_upload_name(filename: str | None, default: str = "upload") -> str:
+    """File name from a browser upload, safe to use inside our own folders.
+
+    Drops any folder parts (so '../../x.mp3' can't escape), keeps letters, digits, '.', '-' and '_',
+    and limits the length.
+    """
+    base = re.split(r"[\\/]", str(filename or ""))[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    if not cleaned:
+        return default
+    stem, dot, ext = cleaned.rpartition(".")
+    if dot and stem:
+        return f"{stem[:70]}.{ext[:8]}"
+    return cleaned[:80]

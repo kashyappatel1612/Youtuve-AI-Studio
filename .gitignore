@@ -56,3 +56,16 @@ content/drafts/**/*.mp4
 content/drafts/**/scenes.json
 content/drafts/**/assets/
 content/previews/
+
+# React frontend
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# Local generated output and machine-specific files
+content/drafts/
+content/subtitles/
+content/music/
+**/.render.lock
+data/*.json
+.claude/

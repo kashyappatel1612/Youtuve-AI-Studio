@@ -358,6 +358,11 @@ def enqueue_due_scheduled_publishes(config: AppConfig, now_utc: datetime | None 
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
 
+    from services.youtube_client import quota_blocked_until
+
+    if quota_blocked_until(config, now) is not None:
+        return 0  # nothing can upload until YouTube's daily quota resets
+
     enqueued = 0
     with db.session_scope(config.db_path) as session:
         rows = list(
@@ -381,6 +386,9 @@ def enqueue_due_scheduled_publishes(config: AppConfig, now_utc: datetime | None 
             if created:
                 enqueued += 1
     return enqueued
+
+
+MAX_SCHEDULED_RETRIES = 3
 
 
 def process_single_scheduled_publish(
@@ -448,11 +456,19 @@ def process_single_scheduled_publish(
         )
         return f"Uploaded Project #{idea_id} as {res.get('video_id')} ({final_status})."
     except Exception as exc:
+        from core.exceptions import YouTubeAPIError, YouTubeQuotaError
+
+        # Quota: wait for the daily reset (no retry counted). Temporary YouTube errors: retry up to
+        # MAX_SCHEDULED_RETRIES times. Anything else (policy, missing files) needs you, so it fails.
+        quota = isinstance(exc, YouTubeQuotaError)
+        transient = isinstance(exc, YouTubeAPIError) and not quota
         with db.session_scope(config.db_path) as session:
             row = session.get(PublishScheduleQueue, qid)
             if row is not None:
-                row.status = "failed"
-                row.retry_count += 1
-                row.last_error = str(exc)[:1000]
+                if not quota:
+                    row.retry_count += 1
+                retry = quota or (transient and row.retry_count < MAX_SCHEDULED_RETRIES)
+                row.status = "scheduled" if retry else "failed"
+                row.last_error = (("Will retry: " if retry else "") + str(exc))[:1000]
                 row.updated_at = utc_now()
         raise

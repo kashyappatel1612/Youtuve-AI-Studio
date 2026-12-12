@@ -44,8 +44,14 @@ class TestStreamlitDashboard(unittest.TestCase):
                     self.assertFalse(at.error, msg=f"Initial render logged UI error: {at.error}")
 
                     radio = at.radio(key="nav_page_radio")
-                    options = list(radio.options)
-                    self.assertEqual(len(options), 5)
+                    from ui.layout import SIDEBAR_KEYS, SIDEBAR_LABELS
+
+                    self.assertEqual(len(radio.options), len(SIDEBAR_KEYS))
+                    options = list(SIDEBAR_KEYS)
+                    for required in ("Overview Dashboard", "Topic Research", "Approval Center", "Script Studio",
+                                     "Voice Studio", "Video Production", "Thumbnail Studio", "SEO Studio",
+                                     "Quality Audit", "Publishing Center", "YouTube Analytics", "Settings"):
+                        self.assertIn(required, SIDEBAR_LABELS.values())
 
                     for option in options:
                         # Fresh AppTest per page: AppTest fails to read state of widgets that
@@ -139,7 +145,8 @@ class TestStreamlitDashboard(unittest.TestCase):
                     self.assertEqual(updated["current_stage"], "Visuals")
                     self.assertEqual(updated["stage_status"], "In Progress")
 
-                    self.assertIn("Video Production", str(at.session_state["active_tool_page"]))
+                    # Every studio page is now in the sidebar, so the jump selects it there.
+                    self.assertEqual(at.session_state["nav_page_radio"], "Video Production")
                     self.assertTrue(
                         any("visuals" in s.value.lower() for s in at.success),
                         msg=f"Expected success banner after advancing, got {[s.value for s in at.success]}",
@@ -161,6 +168,8 @@ class TestStreamlitDashboard(unittest.TestCase):
             db_path = tmp / "dash_topic_approval_test.db"
             content_dir = tmp / "content"
             db.init_db(db_path)
+            # Script Approval is optional (off by default); this test covers it switched on.
+            db.set_preference(db_path, "hybrid_require_script_approval", "true")
 
             env_overrides = {
                 "SQLITE_DB_PATH": str(db_path),

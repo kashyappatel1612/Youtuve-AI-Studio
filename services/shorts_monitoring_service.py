@@ -10,6 +10,7 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
 from core.logger import get_logger
+from services.api_health_service import API_FIX_HINTS, get_api_block, is_permanent_api_error, mark_api_blocked
 from services.youtube_analytics_service import fetch_shorts_video_metrics
 from services.youtube_auth import get_auth_status
 
@@ -72,6 +73,19 @@ def run_post_publish_monitoring(
             "message": "Skipped post-publish monitoring: YouTube OAuth not connected (no fake metrics generated).",
         }
 
+    block = get_api_block(config, "youtube_analytics")
+    if block is not None:
+        return {
+            "ok": False,
+            "snapshots_collected": 0,
+            "skipped": 0,
+            "errors": [],
+            "message": (
+                f"Skipped post-publish monitoring until {block['until']}: YouTube Analytics API is not set up. "
+                + API_FIX_HINTS["youtube_analytics"]
+            ),
+        }
+
     ref_now = now_utc or datetime.now(timezone.utc)
     history = db.list_publishing_history(config.db_path, limit=100)
     existing_analytics = db.list_analytics_records(config.db_path, limit=500)
@@ -88,7 +102,10 @@ def run_post_publish_monitoring(
     errors: list[str] = []
 
     seen_vids: set[str] = set()
+    api_blocked = False
     for pub in history:
+        if api_blocked:
+            break
         yt_vid = str(pub.get("youtube_video_id") or "").strip()
         if not yt_vid or yt_vid in seen_vids:
             continue
@@ -120,6 +137,11 @@ def run_post_publish_monitoring(
                     "Post-publish analytics snapshot failed",
                     extra={"context": {"video_id": yt_vid, "window": window_label, "error": str(exc)[:200]}},
                 )
+                if is_permanent_api_error(exc):
+                    # Every other call would fail the same way: stop now and tell the user how to fix it.
+                    mark_api_blocked(config, "youtube_analytics", exc)
+                    api_blocked = True
+                    break
 
     msg = f"Collected {collected} post-publish snapshot(s); {skipped} video(s) up to date ({trigger_source})."
     logger.info("Post-publish monitoring run finished", extra={"context": {"collected": collected, "skipped": skipped, "errors": len(errors)}})
@@ -171,8 +193,9 @@ def build_performance_recommendations(db_path: Path) -> dict[str, Any]:
 
     for vid, metric in latest_by_vid.items():
         views = float(metric.get("views") or 0)
-        pct = float(metric.get("avg_percentage_viewed") or 50.0)
-        score = views * (pct / 100.0)
+        # Weight by how much of the video people watched only when YouTube reported it; never assume a value.
+        pct = metric.get("avg_percentage_viewed")
+        score = views * (float(pct) / 100.0) if pct is not None else views
         idea_id = metric.get("idea_id")
         idea = ideas.get(int(idea_id)) if idea_id else None
         if idea:

@@ -11,24 +11,34 @@ import core.database as _db_mod
 import core.models as _models_mod
 import ui.layout as _layout_mod
 
-if not hasattr(_models_mod.VideoIdea, "is_archived"):
-    _models_mod = importlib.reload(_models_mod)
-if not hasattr(_db_mod, "CURRENT_SCHEMA_VERSION") or not hasattr(_db_mod, "ensure_schema_current"):
-    _db_mod = importlib.reload(_db_mod)
-if not hasattr(_layout_mod, "render_workspace_stepper"):
-    _layout_mod = importlib.reload(_layout_mod)
+
+def _reload_stale_modules() -> None:
+    """Streamlit hot-reload only re-runs app.py; reload core modules that predate newer code.
+
+    Each check looks for an attribute added in a later stage. When it's missing, the process is
+    still holding an old copy of the module, so it is reloaded in dependency order.
+    """
+    if not hasattr(_models_mod.VideoIdea, "is_archived"):
+        importlib.reload(_models_mod)
+    if not hasattr(_db_mod, "CURRENT_SCHEMA_VERSION") or not hasattr(_db_mod, "ensure_schema_current"):
+        importlib.reload(_db_mod)
+    if not hasattr(_layout_mod, "render_workspace_stepper"):
+        importlib.reload(_layout_mod)
+
+
+_reload_stale_modules()
 
 from config.settings import AppConfig, ensure_runtime_dirs, load_config
-from core.database import CURRENT_SCHEMA_VERSION, ensure_schema_current, get_video_idea, init_db, list_video_ideas
+from core.database import CURRENT_SCHEMA_VERSION, ensure_schema_current, init_db
 from core.logger import get_logger, setup_logging
-from services.capability_service import get_ffmpeg_status
 from services.scheduler_service import get_scheduler
 from services.youtube_auth import get_auth_status
 from ui.layout import (
-    LEGACY_TOOL_PAGES,
-    PAGE_DEFINITIONS,
+    PAGE_ALIASES,
+    SIDEBAR_KEYS,
+    SIDEBAR_LABELS,
+    SIDEBAR_SECTIONS,
     inject_lightweight_css,
-    render_workspace_stepper,
     run_with_error_boundary,
 )
 from ui.pages import (
@@ -37,6 +47,7 @@ from ui.pages import (
     content_calendar,
     home,
     overview,
+    quality_audit,
     script_studio,
     seo_studio,
     settings,
@@ -47,11 +58,6 @@ from ui.pages import (
     voiceover_studio,
     youtube_publishing,
 )
-from core.workflow_view import WORKSPACE_STEPS, get_four_approval_checks, get_workspace_step_states, stage_to_workspace_step
-
-def _render_stage1_videos_hub(config: AppConfig) -> None:
-    """Delegate Videos route to the Stage 2 modular 8-step workspace."""
-    videos.render(config)
 
 
 PAGE_REGISTRY: dict[str, Callable[[AppConfig], None]] = {
@@ -71,36 +77,52 @@ PAGE_REGISTRY: dict[str, Callable[[AppConfig], None]] = {
     "SEO Studio": seo_studio.render,
     "Approval Center": approval_center.render,
     "YouTube Publishing": youtube_publishing.render,
+    "Quality Audit": quality_audit.render,
 }
 
 
+# Cache key includes the AppConfig field names so adding a setting automatically rebuilds the cached
+# runtime after a hot reload (no manual "does the cached config have field X?" checks needed).
+_CONFIG_SIGNATURE = tuple(AppConfig.__dataclass_fields__)
+
+
 @st.cache_resource
-def bootstrap_runtime(_schema_version: str = CURRENT_SCHEMA_VERSION) -> AppConfig:
+def bootstrap_runtime(
+    schema_version: str = CURRENT_SCHEMA_VERSION,
+    config_signature: tuple[str, ...] = _CONFIG_SIGNATURE,
+) -> AppConfig:
     """Initialize config, directories, logging, and SQLite schema once per schema version."""
     config = load_config()
     ensure_runtime_dirs(config)
     setup_logging(config.logs_dir, config.log_level)
     init_db(config.db_path)
     get_scheduler(config, start_if_enabled=config.automation_enabled)
-    get_logger("app").info("Runtime bootstrapped (env=%s, schema=%s)", config.app_env, _schema_version)
+    get_logger("app").info("Runtime bootstrapped (env=%s, schema=%s)", config.app_env, schema_version)
     return config
 
 
 def render_sidebar(config: AppConfig) -> str:
-    """Render clean 5-item sidebar navigation matching the reference design."""
+    """Sidebar with every studio section, grouped Studio / Create / Grow."""
+    group_of = {key: group for group, key, _ in SIDEBAR_SECTIONS}
+
+    def _label(key: str) -> str:
+        label = SIDEBAR_LABELS.get(key, key)
+        prev = SIDEBAR_KEYS[SIDEBAR_KEYS.index(key) - 1] if SIDEBAR_KEYS.index(key) else None
+        # Show the group name on the first item of each group.
+        return f"{label}" if prev and group_of[prev] == group_of[key] else f"{label}   ·  {group_of[key]}"
+
     with st.sidebar:
         st.markdown("### AI Studio")
-        st.write("")
-
-        labels = [name for name, _ in PAGE_DEFINITIONS]
+        if st.session_state.get("nav_page_radio") not in SIDEBAR_KEYS:
+            st.session_state["nav_page_radio"] = "Home"
         selected_page = st.radio(
             "Navigation",
-            options=labels,
+            options=list(SIDEBAR_KEYS),
+            format_func=_label,
             label_visibility="collapsed",
             key="nav_page_radio",
         )
-
-        st.markdown("<div style='height: 18vh;'></div>", unsafe_allow_html=True)
+        st.divider()
         yt_auth = get_auth_status(config)
         if yt_auth["authenticated"]:
             st.caption(":green[YouTube connected]")
@@ -123,10 +145,7 @@ def main() -> None:
     inject_lightweight_css()
 
     try:
-        config = bootstrap_runtime(CURRENT_SCHEMA_VERSION)
-        if not hasattr(config, "visual_mode") or not hasattr(config, "render_backend"):
-            bootstrap_runtime.clear()
-            config = bootstrap_runtime(CURRENT_SCHEMA_VERSION)
+        config = bootstrap_runtime(CURRENT_SCHEMA_VERSION, _CONFIG_SIGNATURE)
         ensure_schema_current(config.db_path)
     except Exception as exc:  # noqa: BLE001
         st.error("Failed to initialize YouTube AI Studio runtime.")
@@ -135,15 +154,12 @@ def main() -> None:
 
     pending_page = st.session_state.pop("pending_nav_page", None)
     if pending_page:
-        if pending_page in LEGACY_TOOL_PAGES:
-            st.session_state["active_tool_page"] = pending_page
-            st.session_state["nav_page_radio"] = "Videos"
-        else:
+        pending_page = PAGE_ALIASES.get(pending_page, pending_page)
+        if pending_page in SIDEBAR_KEYS:
+            st.session_state["nav_page_radio"] = pending_page
+        if st.session_state.get("active_tool_page") not in (None, pending_page):
             st.session_state.pop("active_tool_page", None)
-            if any(name == pending_page for name, _ in PAGE_DEFINITIONS):
-                st.session_state["nav_page_radio"] = pending_page
-        # A programmatic jump is not a manual sidebar click: don't let the check below
-        # clear the tool page we just opened.
+        # A programmatic jump is not a manual sidebar click: keep the "back to workspace" link.
         st.session_state["_last_nav_radio"] = st.session_state.get("nav_page_radio")
 
     prev_nav = st.session_state.get("_last_nav_radio")
@@ -153,8 +169,8 @@ def main() -> None:
         st.session_state.pop("active_tool_page", None)
     st.session_state["_last_nav_radio"] = cur_nav
 
-    active_tool = st.session_state.get("active_tool_page") if selected_page == "Videos" else None
-    route_page = active_tool or selected_page
+    route_page = selected_page
+    opened_from_workspace = st.session_state.get("active_tool_page") == route_page and route_page != "Videos"
 
     flash = st.session_state.pop("flash_message", None)
     if isinstance(flash, tuple) and len(flash) == 2:
@@ -174,17 +190,11 @@ def main() -> None:
         t_icon = "✅" if t_level == "success" else ("⚠️" if t_level == "warning" else "❌")
         st.toast(t_text, icon=t_icon)
 
-    if active_tool:
-        nav_b1, nav_b2 = st.columns([1.2, 4])
-        with nav_b1:
-            if st.button("<- Back to Home", key="legacy_back_home"):
-                st.session_state.pop("active_tool_page", None)
-                st.session_state["pending_nav_page"] = "Home"
-                st.rerun()
-        with nav_b2:
-            if st.button("Back to Video Workspace", key="legacy_to_hub"):
-                st.session_state.pop("active_tool_page", None)
-                st.rerun()
+    if opened_from_workspace:
+        if st.button("<- Back to video workspace", key="legacy_to_hub"):
+            st.session_state.pop("active_tool_page", None)
+            st.session_state["pending_nav_page"] = "Videos"
+            st.rerun()
 
     page_renderer = PAGE_REGISTRY.get(route_page, home.render)
     run_with_error_boundary(page_renderer, config)

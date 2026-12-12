@@ -7,10 +7,6 @@ class StudioError(Exception):
     """Base exception for all YouTube AI Studio errors."""
 
 
-class ConfigurationError(StudioError):
-    """Raised when application configuration is invalid."""
-
-
 class ValidationError(StudioError):
     """Raised when user or service input fails validation."""
 

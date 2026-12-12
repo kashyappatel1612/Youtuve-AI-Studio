@@ -11,8 +11,9 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import WorkflowPolicyError
 from services.publishing_scheduler_service import UPLOAD_MODES, schedule_approved_publish
-from services.youtube_auth import authenticate_desktop_app, get_auth_status
-from services.youtube_data_service import upload_approved_video
+from services.youtube_auth import FORCE_SSL_SCOPE, authenticate_desktop_app, get_auth_status, has_scope
+from services.youtube_client import quota_blocked_until
+from services.youtube_data_service import post_comment_on_own_video, upload_approved_video
 from ui.pages.workspace._common import handle_step_error, render_legacy_tool_shortcut, render_step_card_header
 
 
@@ -35,10 +36,13 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             cta_disabled=not can_publish,
         )
 
+        quota_until = quota_blocked_until(config)
+        if quota_until is not None:
+            st.warning(f"YouTube's daily API quota is used up; uploads wait until about {quota_until.astimezone().strftime('%d %b %H:%M')}.")
         if redo_steps:
             st.error(f"Blocked: Earlier edits mean steps need redo first ({', '.join(redo_steps)}).")
         elif not pub_approved:
-            st.warning("Publishing Approval in Step 7 is required before uploading.")
+            st.warning("Final Video Approval in Step 7 is required before uploading.")
 
         col_l, col_r = st.columns([1.3, 1.3])
         with col_l:
@@ -74,6 +78,15 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             with st.expander("Advanced options", expanded=False):
                 yt_cat = st.text_input("YouTube category ID", value="28", key=f"ws_pub_cat_{idea_id}")
                 upload_thumb = st.checkbox("Upload selected thumbnail", value=True, key=f"ws_pub_thumb_{idea_id}")
+                caps_allowed = has_scope(config, FORCE_SSL_SCOPE)
+                upload_caps = st.checkbox(
+                    "Upload subtitles as YouTube captions",
+                    value=caps_allowed,
+                    disabled=not caps_allowed,
+                    help="Needs 'Allow captions & comments' in YouTube Publishing. Recommended for Hindi videos, "
+                    "whose captions can't be burned into the picture on this PC.",
+                    key=f"ws_pub_caps_{idea_id}",
+                )
                 if not auth_status["authenticated"] and st.button("Connect YouTube OAuth", key=f"ws_pub_oauth_{idea_id}"):
                     try:
                         authenticate_desktop_app(config)
@@ -89,11 +102,29 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                     vid_id = existing_upload.get("youtube_video_id")
                     st.markdown(":green[**Published on YouTube**]")
                     st.code(f"https://www.youtube.com/watch?v={vid_id}", language="text")
+                    pinned = str(idea.get("seo_pinned_comment") or "").strip()
+                    if pinned:
+                        st.caption("Prepared pinned comment:")
+                        st.code(pinned, language="text")
+                        if has_scope(config, FORCE_SSL_SCOPE):
+                            if st.button("Post this comment on the video", key=f"ws_pub_comment_{idea_id}"):
+                                try:
+                                    post_comment_on_own_video(config, str(vid_id), pinned)
+                                    db.log_activity(config.db_path, "YouTube Publishing", "Comment Posted", f"video_id={vid_id}", idea_id=idea_id)
+                                    st.success("Posted. Now pin it: YouTube Studio > Comments > ⋮ > Pin (YouTube's API can't pin).")
+                                except Exception as exc:  # noqa: BLE001
+                                    st.error(str(exc))
+                        else:
+                            st.caption("Copy it, post it under your video and pin it (or allow captions & comments in YouTube Publishing to post it from here).")
                 else:
                     st.markdown(":green[**YouTube connected**]" if auth_status["authenticated"] else ":orange[**YouTube not connected**]")
                     st.caption(f"**Title:** {idea.get('seo_title') or idea.get('title')}")
                     st.caption(f"**Audience:** {'Made for Kids' if idea.get('made_for_kids') else 'General / Not Made for Kids'}")
-                    st.caption(f"**Publishing Approval:** {':green[Approved]' if pub_approved else ':orange[Pending]'}")
+                    st.caption(f"**Final Video Approval:** {':green[Approved]' if pub_approved else ':orange[Pending]'}")
+                    last = next((h for h in db.list_publishing_history(config.db_path, limit=50)
+                                 if int(h["idea_id"]) == idea_id and not h.get("youtube_video_id")), None)
+                    if last and last.get("error_message"):
+                        st.caption(f":orange[Last attempt ({last['status']}): {last['error_message'][:200]}]")
 
         if pub_clicked:
             if not confirmed:
@@ -123,9 +154,11 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                                 youtube_category_id=yt_cat,
                                 upload_thumbnail=upload_thumb,
                                 allow_public_override=(privacy_val == "public"),
+                                upload_captions=upload_caps,
                             )
                         db.clear_redo_step(config.db_path, idea_id, "Publish")
-                        st.session_state["flash_message"] = ("success", f"Uploaded to YouTube: {up.get('video_id')}")
+                        extra = " ".join(x for x in (up.get("captions") or "", f"Thumbnail: {up['thumbnail_error']}" if up.get("thumbnail_error") else "") if x)
+                        st.session_state["flash_message"] = ("success", f"Uploaded to YouTube: {up.get('video_id')}. {extra}".strip())
                         st.rerun()
                 except WorkflowPolicyError as exc:
                     st.error(str(exc))

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -22,16 +21,13 @@ from core.models import (
     ApprovalRequest,
     AutomationJobLog,
     Base,
-    ChannelScheduleRule,
     GeneratedVideo,
     MediaAsset,
     Notification,
-    PipelineJob,
     PublishingHistory,
     PublishScheduleQueue,
     QualityReport,
     ResearchReference,
-    SchemaMigration,
     Script,
     StudioPreference,
     Thumbnail,
@@ -45,7 +41,7 @@ from core.workflow import normalize_stage_name
 
 logger = get_logger("database")
 
-CURRENT_SCHEMA_VERSION = "005_relative_file_paths"
+CURRENT_SCHEMA_VERSION = "007_seo_keywords_pinned_comment"
 _ENGINE_CACHE: dict[str, Engine] = {}
 _SESSION_CACHE: dict[str, sessionmaker[Session]] = {}
 _VERIFIED_SCHEMAS: set[tuple[str, str]] = set()
@@ -64,6 +60,9 @@ _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
         "seo_title_options_json": "TEXT NOT NULL DEFAULT '[]'",
         "seo_hashtags": "VARCHAR(300) NOT NULL DEFAULT ''",
         "seo_chapters": "TEXT NOT NULL DEFAULT ''",
+        "seo_keywords": "VARCHAR(300) NOT NULL DEFAULT ''",
+        "seo_pinned_comment": "TEXT NOT NULL DEFAULT ''",
+        "seo_thumbnail_text": "VARCHAR(80) NOT NULL DEFAULT ''",
         "metadata_preview_approved": "INTEGER NOT NULL DEFAULT 0",
         "made_for_kids": "INTEGER NOT NULL DEFAULT 0",
         "selected_hook": "TEXT NOT NULL DEFAULT ''",
@@ -80,6 +79,8 @@ _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
         "dedupe_key": "VARCHAR(160) NOT NULL DEFAULT ''",
         "retry_count": "INTEGER NOT NULL DEFAULT 0",
         "last_error": "TEXT NOT NULL DEFAULT ''",
+        "content_language": "VARCHAR(20) NOT NULL DEFAULT 'Hinglish'",
+        "market_signals_json": "TEXT NOT NULL DEFAULT '{}'",
     },
     "scripts": {
         "format_type": "VARCHAR(40) NOT NULL DEFAULT 'Long-form (5-10m)'",
@@ -236,6 +237,8 @@ def _record_schema_migrations(engine: Engine) -> None:
         ("003_shorts_optimization_and_monitoring", "Add Shorts optimization breakdown, audience/hook metadata, and Shorts analytics snapshot fields"),
         ("004_ui_redesign_state", "Add soft archive, persistent Needs-redo tracking, and SQLite step drafts"),
         ("005_relative_file_paths", "Store media/voiceover/video/thumbnail file paths relative to the project folder"),
+        ("006_language_and_market_signals", "Per-video spoken language and real YouTube demand/competition data"),
+        ("007_seo_keywords_pinned_comment", "SEO keywords, pinned-comment suggestion and thumbnail text recommendation"),
     )
     with engine.begin() as conn:
         conn.execute(
@@ -457,6 +460,9 @@ def _serialize_idea(
         "seo_tags": idea.seo_tags,
         "seo_hashtags": idea.seo_hashtags,
         "seo_chapters": idea.seo_chapters,
+        "seo_keywords": getattr(idea, "seo_keywords", "") or "",
+        "seo_pinned_comment": getattr(idea, "seo_pinned_comment", "") or "",
+        "seo_thumbnail_text": getattr(idea, "seo_thumbnail_text", "") or "",
         "metadata_preview_approved": bool(idea.metadata_preview_approved),
         "made_for_kids": bool(idea.made_for_kids),
         "selected_hook": idea.selected_hook,
@@ -464,11 +470,15 @@ def _serialize_idea(
         "archived_at": _format_dt(getattr(idea, "archived_at", None)),
         "redo_steps": _parse_json_obj(getattr(idea, "redo_steps_json", "[]"), []),
         "step_drafts": _parse_json_obj(getattr(idea, "step_drafts_json", "{}"), {}),
+        "content_language": getattr(idea, "content_language", "") or "Hinglish",
+        "market_signals": _parse_json_obj(getattr(idea, "market_signals_json", "{}"), {}),
         "script_id": latest_script.id if latest_script else None,
         "script_version": latest_script.version if latest_script else 0,
         "script_draft": latest_script.content if latest_script else "",
         "script_word_count": latest_script.word_count if latest_script else 0,
-        "script_format": latest_script.format_type if latest_script else "Long-form (5-10m)",
+        # Before a script exists, the format chosen for the video is the one to report (a new Short
+        # used to read as long-form until its script was written).
+        "script_format": latest_script.format_type if latest_script else (idea.target_format or "Long-form (5-10m)"),
         "script_language": latest_script.language_style if latest_script else "Hinglish (Hindi + English)",
         "script_duration_target": latest_script.duration_target if latest_script else "6-8 minutes",
         "script_hook": latest_script.opening_hook if latest_script else "",
@@ -545,6 +555,51 @@ def _latest_for_idea(session: Session, model: type[Any], idea_id: int) -> Any:
     ).scalar_one_or_none()
 
 
+def _rows_by_idea(session: Session, model: type[Any], idea_ids: list[int]) -> dict[int, list[Any]]:
+    """Load every `model` row for the given ideas in a few queries, grouped by idea_id."""
+    grouped: dict[int, list[Any]] = {}
+    for start in range(0, len(idea_ids), 500):
+        chunk = idea_ids[start : start + 500]
+        for row in session.scalars(select(model).where(model.idea_id.in_(chunk))).all():
+            grouped.setdefault(int(row.idea_id), []).append(row)
+    return grouped
+
+
+def _bulk_children(session: Session, idea_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Same result as the per-idea helpers below, but with ~7 queries total instead of ~7 per idea."""
+    scripts = _rows_by_idea(session, Script, idea_ids)
+    voiceovers = _rows_by_idea(session, Voiceover, idea_ids)
+    videos = _rows_by_idea(session, GeneratedVideo, idea_ids)
+    thumbs = _rows_by_idea(session, Thumbnail, idea_ids)
+    refs = _rows_by_idea(session, ResearchReference, idea_ids)
+    assets = _rows_by_idea(session, MediaAsset, idea_ids)
+
+    def _latest(rows: list[Any]) -> Any:
+        return max(rows, key=lambda r: r.id) if rows else None
+
+    out: dict[int, dict[str, Any]] = {}
+    for idea_id in idea_ids:
+        idea_scripts = scripts.get(idea_id, [])
+        active = [s for s in idea_scripts if s.is_active == 1]
+        latest_script = (
+            max(active, key=lambda s: (s.version, s.id)) if active else _latest(idea_scripts)
+        )
+        idea_thumbs = thumbs.get(idea_id, [])
+        out[idea_id] = {
+            "latest_script": latest_script,
+            "latest_voiceover": _latest(voiceovers.get(idea_id, [])),
+            "latest_video": _latest(videos.get(idea_id, [])),
+            "latest_thumbnail": _latest(idea_thumbs),
+            "references": sorted(refs.get(idea_id, []), key=lambda r: r.id),
+            "assets": sorted(
+                assets.get(idea_id, []),
+                key=lambda a: (a.scene_number is None, a.scene_number or 0, a.id),
+            ),
+            "thumbnails": sorted(idea_thumbs, key=lambda t: (-int(t.is_selected or 0), -t.id)),
+        }
+    return out
+
+
 def _references_for_idea(session: Session, idea_id: int) -> list[ResearchReference]:
     return list(
         session.scalars(
@@ -602,8 +657,17 @@ def create_video_idea(
     target_format: str = "Long-form (5-10m)",
     schedule_rule_id: int | None = None,
     target_publish_at_utc: datetime | None = None,
+    content_language: str | None = None,
+    market_signals: dict[str, Any] | None = None,
 ) -> int:
-    """Create a VideoIdea with optional AI research metadata and references."""
+    """Create a VideoIdea with optional AI research metadata and references.
+
+    ``content_language`` defaults to the channel default from Settings (Hinglish when never set).
+    """
+    if not content_language:
+        from core.languages import normalize_content_language
+
+        content_language = normalize_content_language(get_preference(db_path, "default_content_language", "Hinglish"))
     with session_scope(db_path) as session:
         idea = VideoIdea(
             title=title,
@@ -627,6 +691,8 @@ def create_video_idea(
             schedule_rule_id=schedule_rule_id,
             target_publish_at_utc=target_publish_at_utc,
             dedupe_key=compute_dedupe_key(title),
+            content_language=content_language[:20],
+            market_signals_json=json.dumps(market_signals or {}, ensure_ascii=False),
         )
         session.add(idea)
         session.flush()
@@ -673,19 +739,8 @@ def list_video_ideas(
             allowed_stages = [normalized_filter, *legacy_matches]
             stmt = stmt.where(VideoIdea.current_stage.in_(allowed_stages))
         ideas = list(session.scalars(stmt).all())
-        return [
-            _serialize_idea(
-                idea,
-                latest_script=_latest_for_idea(session, Script, idea.id),
-                latest_voiceover=_latest_for_idea(session, Voiceover, idea.id),
-                latest_video=_latest_for_idea(session, GeneratedVideo, idea.id),
-                latest_thumbnail=_latest_for_idea(session, Thumbnail, idea.id),
-                references=_references_for_idea(session, idea.id),
-                assets=_assets_for_idea(session, idea.id),
-                thumbnails=_thumbnails_for_idea(session, idea.id),
-            )
-            for idea in ideas
-        ]
+        children = _bulk_children(session, [int(idea.id) for idea in ideas])
+        return [_serialize_idea(idea, **children[int(idea.id)]) for idea in ideas]
 
 
 def get_video_idea(db_path: Path, idea_id: int) -> dict[str, Any] | None:
@@ -711,6 +766,8 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
     allowed = {
         "title",
         "category",
+        "content_language",
+        "market_signals_json",
         "niche",
         "target_audience",
         "notes",
@@ -740,6 +797,9 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
         "seo_tags",
         "seo_hashtags",
         "seo_chapters",
+        "seo_keywords",
+        "seo_pinned_comment",
+        "seo_thumbnail_text",
         "metadata_preview_approved",
         "made_for_kids",
         "selected_hook",
@@ -748,6 +808,13 @@ def update_video_idea_fields(db_path: Path, idea_id: int, **fields: Any) -> bool
         "redo_steps_json",
         "step_drafts_json",
     }
+    unknown = sorted(set(fields) - allowed)
+    if unknown:
+        # Surface typos instead of silently dropping them.
+        logger.warning(
+            "update_video_idea_fields ignored unknown field(s)",
+            extra={"context": {"idea_id": idea_id, "fields": unknown}},
+        )
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
@@ -959,25 +1026,30 @@ def delete_media_asset(db_path: Path, asset_id: int) -> bool:
 def upsert_generated_video_notes(
     db_path: Path,
     idea_id: int,
-    production_notes: str = "",
-    aspect_ratio: str = "16:9",
-    resolution: str = "1280x720",
-    transition_style: str = "fade",
-    background_music_path: str = "",
-    music_volume: float = 0.15,
-    subtitle_path: str = "",
+    production_notes: str | None = None,
+    aspect_ratio: str | None = None,
+    resolution: str | None = None,
+    transition_style: str | None = None,
+    background_music_path: str | None = None,
+    music_volume: float | None = None,
+    subtitle_path: str | None = None,
     preview_path: str | None = None,
     preview_approved: bool | None = None,
     output_path: str | None = None,
     duration_seconds: float | None = None,
-    engine: str = "FFmpeg",
+    engine: str | None = None,
     status: str | None = None,
     policy_blocked_reason: str | None = None,
     validation_report_json: str | None = None,
     timeline_plan_json: str | None = None,
     ffmpeg_command: str | None = None,
 ) -> int:
-    """Create or update GeneratedVideo plan, preview, validation, and output metadata."""
+    """Create or update GeneratedVideo plan, preview, validation, and output metadata.
+
+    On update, any argument left as None keeps the stored value. (Before, omitted arguments reset
+    the aspect ratio to 16:9, the resolution to 1280x720 and cleared music/subtitles, which made
+    vertical Shorts look horizontal to later checks.)
+    """
     with session_scope(db_path) as session:
         idea = session.get(VideoIdea, idea_id)
         if idea is None:
@@ -988,18 +1060,18 @@ def upsert_generated_video_notes(
             gv = GeneratedVideo(
                 idea_id=idea_id,
                 voiceover_id=latest_vo.id if latest_vo else None,
-                aspect_ratio=aspect_ratio,
-                resolution=resolution,
-                transition_style=transition_style,
-                background_music_path=background_music_path,
-                music_volume=music_volume,
-                subtitle_path=subtitle_path,
+                aspect_ratio=aspect_ratio or "16:9",
+                resolution=resolution or "1280x720",
+                transition_style=transition_style or "fade",
+                background_music_path=background_music_path or "",
+                music_volume=0.15 if music_volume is None else music_volume,
+                subtitle_path=subtitle_path or "",
                 preview_path=preview_path or "",
                 preview_approved=1 if preview_approved else 0,
                 duration_seconds=duration_seconds,
-                production_notes=production_notes,
+                production_notes=production_notes or "",
                 output_path=output_path or "",
-                engine=engine,
+                engine=engine or "FFmpeg",
                 status=status or "Draft Plan",
                 policy_blocked_reason=policy_blocked_reason or "",
                 validation_report_json=validation_report_json or "{}",
@@ -1010,14 +1082,18 @@ def upsert_generated_video_notes(
             session.flush()
         else:
             gv.voiceover_id = latest_vo.id if latest_vo else gv.voiceover_id
-            gv.aspect_ratio = aspect_ratio
-            gv.resolution = resolution
-            gv.transition_style = transition_style
-            gv.background_music_path = background_music_path
-            gv.music_volume = music_volume
-            gv.subtitle_path = subtitle_path
-            gv.production_notes = production_notes
-            gv.engine = engine
+            for attr, value in (
+                ("aspect_ratio", aspect_ratio),
+                ("resolution", resolution),
+                ("transition_style", transition_style),
+                ("background_music_path", background_music_path),
+                ("music_volume", music_volume),
+                ("subtitle_path", subtitle_path),
+                ("production_notes", production_notes),
+                ("engine", engine),
+            ):
+                if value is not None:
+                    setattr(gv, attr, value)
             if preview_path is not None:
                 gv.preview_path = preview_path
             if preview_approved is not None:
@@ -1462,6 +1538,24 @@ def record_publishing_attempt(
             )
         )
         return int(rec.id)
+
+
+def update_publishing_record(db_path: Path, record_id: int, **fields: Any) -> bool:
+    """Update status / thumbnail_uploaded / error_message of a publishing record after the fact."""
+    allowed = {"status", "thumbnail_uploaded", "error_message"}
+    with session_scope(db_path) as session:
+        rec = session.get(PublishingHistory, int(record_id))
+        if rec is None:
+            return False
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"Field '{key}' cannot be updated on a publishing record.")
+            if key == "thumbnail_uploaded":
+                value = 1 if value else 0
+            elif key == "status":
+                value = str(value)[:50]
+            setattr(rec, key, value)
+        return True
 
 
 def list_publishing_history(db_path: Path, limit: int = 50) -> list[dict[str, Any]]:
@@ -2065,31 +2159,3 @@ def cancel_scheduled_publishes_for_idea(
             idea.updated_at = now
     return cancelled
 
-
-def get_all_table_row_counts(db_path: Path) -> dict[str, int]:
-    """Return row counts across all core and hybrid automation tables."""
-    models: tuple[tuple[str, type[Any]], ...] = (
-        ("Video Ideas", VideoIdea),
-        ("Research References", ResearchReference),
-        ("Scripts", Script),
-        ("Voiceovers", Voiceover),
-        ("Media Assets", MediaAsset),
-        ("Generated Videos", GeneratedVideo),
-        ("Thumbnails", Thumbnail),
-        ("Approval Requests", ApprovalRequest),
-        ("Publishing History", PublishingHistory),
-        ("Analytics", Analytics),
-        ("Activity Logs", ActivityLog),
-        ("Weekly Content Plans", WeeklyContentPlan),
-        ("Channel Schedule Rules", ChannelScheduleRule),
-        ("Pipeline Jobs", PipelineJob),
-        ("Quality Reports", QualityReport),
-        ("Publish Schedule Queue", PublishScheduleQueue),
-        ("Notifications", Notification),
-        ("Automation Job Logs", AutomationJobLog),
-    )
-    counts: dict[str, int] = {}
-    with session_scope(db_path) as session:
-        for label, model in models:
-            counts[label] = int(session.scalar(select(func.count()).select_from(model)) or 0)
-    return counts

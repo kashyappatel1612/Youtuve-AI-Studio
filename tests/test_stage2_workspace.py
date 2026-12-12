@@ -7,13 +7,12 @@ import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from config.settings import load_config
 from core import database as db
 from core.workflow_view import get_workspace_step_states
-from services.project_service import move_project_stage, submit_approval_decision
+from services.project_service import move_project_stage
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REAL_DB_PATH = REPO_ROOT / "data" / "youtube_studio.db"

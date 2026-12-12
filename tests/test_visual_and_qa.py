@@ -17,6 +17,7 @@ from services.quality_audit_service import run_quality_audit
 from services.seo_service import confirm_metadata_preview, generate_local_seo_package, save_seo_package
 from services.thumbnail_service import create_thumbnail_variations
 from services.visual_sourcing_service import collect_asset_attributions, source_visual_assets_for_idea
+from tests.render_fakes import attach_fake_video, fake_rendering, write_test_voice
 
 
 class TestVisualSourcingAndQualityAudit(unittest.TestCase):
@@ -93,8 +94,8 @@ class TestVisualSourcingAndQualityAudit(unittest.TestCase):
         )
         mp3 = self.config.audio_dir / "vo.mp3"
         srt = self.config.subtitles_dir / "vo.srt"
-        mp3.write_bytes(b"ID3audio")
         srt.write_text("1\n00:00:00,000 --> 00:00:35,000\nHook line for students.\n", encoding="utf-8")
+        write_test_voice(mp3, srt.read_text(encoding="utf-8"))
         db.upsert_voiceover(
             self.db_path, idea_id, audio_path=str(mp3), subtitle_path=str(srt), duration_seconds=35.0
         )
@@ -121,7 +122,13 @@ class TestVisualSourcingAndQualityAudit(unittest.TestCase):
         )
         confirm_metadata_preview(self.db_path, idea_id)
 
-        qa = run_quality_audit(self.config, idea_id, save_to_db=True)
+        # Without a finished MP4 the audit must block ...
+        qa_no_video = run_quality_audit(self.config, idea_id, save_to_db=False)
+        self.assertTrue(any("No finished MP4" in b for b in qa_no_video.blocking_issues))
+        # ... and pass once one exists.
+        attach_fake_video(self.config, idea_id, "9:16")
+        with fake_rendering():
+            qa = run_quality_audit(self.config, idea_id, save_to_db=True)
         self.assertEqual(qa.blocking_issues, [])
         self.assertGreaterEqual(qa.score, 80.0)
         persisted = db.get_latest_quality_report(self.db_path, idea_id)
@@ -171,6 +178,13 @@ class TestVisualSourcingAndQualityAudit(unittest.TestCase):
             current_stage="Final Preview",
             stage_status="Ready",
         )
+
+        no_video, message = move_project_stage(
+            self.db_path, idea_id, "Publishing Approval", ffmpeg_enabled=False, require_script_approval=False
+        )
+        self.assertFalse(no_video)
+        self.assertIn("no finished MP4", message)
+        attach_fake_video(self.config, idea_id)
 
         blocked, message = move_project_stage(
             self.db_path,

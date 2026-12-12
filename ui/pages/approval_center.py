@@ -10,7 +10,7 @@ import streamlit as st
 from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
-from core.workflow import APPROVAL_GATES
+from core.workflow import APPROVAL_GATES, gate_display_name
 from services.auto_visuals_service import load_scenes_manifest
 from services.project_service import (
     _is_script_approval_required,
@@ -35,7 +35,7 @@ def render(config: AppConfig) -> None:
     """Render Approval Center with video/thumbnail preview, privacy, editing, and history."""
     render_page_header(
         title="Approval Center",
-        subtitle="Human-in-the-loop review for Topic Approval, Script Approval, and Publishing Approval.",
+        subtitle="Two required gates: Topic Approval and Final Video Approval (Script Approval is optional in Settings).",
         status_label="Approval Gates Active",
         status_kind="ok",
     )
@@ -53,7 +53,7 @@ def render(config: AppConfig) -> None:
             with c1:
                 st.write(f"**#{fp['id']} — {fp['title']}** (Privacy: `{fp.get('intended_privacy', 'private')}`)")
             with c2:
-                if st.button("Send to Publishing Approval", key=f"fp_to_pub_{fp['id']}"):
+                if st.button("Send to Final Video Approval", key=f"fp_to_pub_{fp['id']}"):
                     ok, msg = move_project_stage(
                         config.db_path, fp["id"], "Publishing Approval", config.ffmpeg_enabled
                     )
@@ -109,10 +109,10 @@ def render(config: AppConfig) -> None:
                     st.markdown(f"**#{up_proj['id']} — {up_proj['title']}**")
                     st.caption(
                         f"Current Stage: `{up_proj['current_stage']}` (`{up_proj['stage_status']}`) | "
-                        f"Missing Required Gate: `{missing_gate}`"
+                        f"Missing Required Gate: `{gate_display_name(missing_gate)}`"
                     )
                 with u2:
-                    if st.button(f"Submit for {missing_gate}", type="primary", key=f"ac_sub_{missing_gate}_{up_proj['id']}"):
+                    if st.button(f"Submit for {gate_display_name(missing_gate)}", type="primary", key=f"ac_sub_{missing_gate}_{up_proj['id']}"):
                         ok_s, msg_s = submit_for_approval(
                             config.db_path, up_proj["id"], missing_gate, config.ffmpeg_enabled
                         )
@@ -120,7 +120,7 @@ def render(config: AppConfig) -> None:
                             st.session_state["selected_project_id"] = up_proj["id"]
                             st.session_state["flash_message"] = (
                                 "success",
-                                f"Submitted Project #{up_proj['id']} for {missing_gate}. Approve or reject below.",
+                                f"Submitted Project #{up_proj['id']} for {gate_display_name(missing_gate)}. Approve or reject below.",
                             )
                             st.rerun()
                         else:
@@ -141,7 +141,7 @@ def render(config: AppConfig) -> None:
             req_badge = f" | Request #{req_info['id']} (`{req_info['decision']}`)" if req_info else ""
             with st.container(border=True):
                 st.markdown(
-                    f"**#{proj['id']} — {proj['title']}**{active_badge} | Gate: `{gate}` | "
+                    f"**#{proj['id']} — {proj['title']}**{active_badge} | Gate: `{gate_display_name(gate)}` | "
                     f"Status: `{proj['stage_status']}`{req_badge} | Upload Privacy: `{proj.get('intended_privacy', 'private')}`{score_badge}"
                 )
 
@@ -299,13 +299,18 @@ def render(config: AppConfig) -> None:
                             render_table(qa["checks"])
                         for blk in qa.get("blocking_issues") or []:
                             st.error(blk)
+                        recs = list((qa.get("optimization_payload") or {}).get("recommendations") or [])
+                        if recs:
+                            st.markdown("**How to improve**")
+                            for rec in recs[:10]:
+                                st.markdown(f"- {rec}")
                     else:
                         st.caption("No quality audit report recorded yet.")
                     if st.button("Run Quality & Compliance Audit", key=f"qa_run_{proj['id']}_{gate}"):
                         run_quality_audit(config, proj["id"], save_to_db=True)
                         st.rerun()
 
-                with st.expander("Edit Publishing Metadata Before Final Approval", expanded=False):
+                with st.expander("Edit Publishing Metadata Before Final Video Approval", expanded=False):
                     with st.form(f"edit_before_approval_{proj['id']}_{gate}"):
                         ed_title = st.text_input("Working Topic Title", value=proj["title"])
                         ed_notes = st.text_area("Research / Angle Notes", value=proj.get("notes", ""), height=75)
@@ -439,11 +444,11 @@ def render(config: AppConfig) -> None:
                             st.session_state["selected_project_id"] = proj["id"]
                             st.session_state.pop("voiceover_project_select", None)
                             st.session_state.pop("video_project_select", None)
-                            if chosen_decision == "Approved" and gate == "Topic Approval" and proj.get("script_draft"):
-                                msg = (
-                                    f"{msg} Existing script draft is ready — submit and approve Script Approval "
-                                    "before advancing Voiceover to Visuals."
-                                )
+                            if chosen_decision == "Approved" and gate == "Topic Approval":
+                                from services.scheduler_service import queue_production_after_topic_approval
+
+                                _, prod_msg = queue_production_after_topic_approval(config, int(proj["id"]))
+                                msg = f"{msg} {prod_msg}"
                             st.session_state["flash_message"] = ("success", msg)
                             st.rerun()
                         else:

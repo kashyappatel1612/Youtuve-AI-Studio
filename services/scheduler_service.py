@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
-from typing import Any
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -19,7 +21,16 @@ from services.job_queue_service import (
     enqueue_job,
     fail_job,
     reap_expired_jobs,
+    renew_job_lease,
 )
+from services.api_health_service import (
+    API_FIX_HINTS,
+    clear_api_block,
+    get_api_block,
+    is_permanent_api_error,
+    mark_api_blocked,
+)
+from services.maintenance_service import run_daily_maintenance
 from services.orchestrator_service import (
     queue_weekly_plan_for_approval,
     run_automated_production_for_idea,
@@ -32,8 +43,16 @@ from services.youtube_auth import get_auth_status
 
 logger = get_logger("scheduler")
 
+# A standalone worker that wrote a heartbeat within this window is treated as alive, and the
+# in-app scheduler leaves job processing to it so two processes never render at the same time.
+WORKER_ALIVE_WINDOW_SECONDS = 180
+JOB_LEASE_SECONDS = 600
+LEASE_RENEW_INTERVAL_SECONDS = 120
+IN_APP_WORKER_ID = "in-app-scheduler"
+
 _SCHEDULER_LOCK = threading.Lock()
 _SCHEDULER_INSTANCE: BackgroundScheduler | None = None
+_SCHEDULER_CONFIG: AppConfig | None = None
 
 
 def weekly_content_planner_job(config: AppConfig, trigger_source: str = "scheduler") -> str:
@@ -47,6 +66,10 @@ def weekly_content_planner_job(config: AppConfig, trigger_source: str = "schedul
                 queued += 1
 
     msg = f"Queued {queued} weekly plan item(s) for Topic Approval."
+    if queued == 0 and trigger_source == "worker":
+        # The standalone worker calls this every tick (default 10s); logging an empty run each
+        # time floods automation_job_logs, so only record worker runs that actually queued work.
+        return msg
     db.log_automation_job(
         db_path=config.db_path,
         job_id="weekly_content_planner",
@@ -59,82 +82,81 @@ def weekly_content_planner_job(config: AppConfig, trigger_source: str = "schedul
     return msg
 
 
+def is_standalone_worker_alive(config: AppConfig, window_seconds: int = WORKER_ALIVE_WINDOW_SECONDS) -> bool:
+    """Return True when `python -m worker.runner` recorded a heartbeat recently."""
+    raw = db.get_preference(config.db_path, "worker_last_heartbeat_utc", "")
+    if not raw:
+        return False
+    try:
+        beat = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - beat).total_seconds() <= window_seconds
+
+
 def approved_production_runner_job(config: AppConfig, trigger_source: str = "scheduler") -> str:
-    """Produce content plans/ideas that passed required upstream gates (never bypasses approval)."""
-    plans = db.list_weekly_plans(config.db_path, limit=50)
-    produced = 0
-    scripted = 0
-    skipped = 0
-    failed = 0
+    """Queue approved production work, then process it through the same leased job queue.
 
-    candidate_ids: set[int] = set()
-    for plan in plans:
-        if plan.get("auto_produce") and plan.get("idea_id") and plan["status"] not in {"Completed"}:
-            candidate_ids.add(int(plan["idea_id"]))
+    Production never runs outside the queue, so the in-app scheduler and the standalone worker
+    can't produce the same video twice. When a standalone worker is alive, this job only queues
+    work and leaves processing to the worker (keeps heavy rendering out of the Streamlit process).
+    """
+    if config.automation_mode == "paused":
+        msg = "Skipped: automation is paused (AUTOMATION_MODE=paused)."
+        db.log_automation_job(
+            db_path=config.db_path,
+            job_id="approved_production_runner",
+            job_name="Approved Content Production",
+            trigger_source=trigger_source,
+            status="Skipped (Paused)",
+            details=msg,
+        )
+        return msg
 
-    for idea in db.list_video_ideas(config.db_path):
-        if idea["current_stage"] in {"Script", "Voiceover", "Visuals"} and idea["stage_status"] == "In Progress":
-            candidate_ids.add(int(idea["id"]))
+    run_daily_maintenance(config)
+    enqueued = enqueue_due_production_jobs(config)
+    if is_standalone_worker_alive(config):
+        summary = f"Queued {enqueued} production job(s); the standalone worker will process them."
+        status = "Success"
+    else:
+        stats = process_queued_jobs(config, worker_id=IN_APP_WORKER_ID, max_jobs=1)
+        summary = (
+            f"Queued {enqueued} production job(s); processed in-app: "
+            f"{stats['completed']} completed, {stats['failed']} failed."
+        )
+        status = "Success" if stats["failed"] == 0 else "Partial"
 
-    need_script_gate = _is_script_approval_required(config.db_path)
-
-    for idea_id in sorted(candidate_ids):
-        topic_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Topic Approval",))
-        if not topic_ok:
-            skipped += 1
-            continue
-
-        script_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Script Approval",))
-        idea_obj = db.get_video_idea(config.db_path, idea_id)
-        if need_script_gate and not script_ok:
-            if idea_obj and not idea_obj.get("script_draft"):
-                try:
-                    ok_s, _ = run_automated_script_for_idea(config, idea_id, require_script_approval=True)
-                    if ok_s:
-                        scripted += 1
-                        continue
-                except StudioError as exc:
-                    failed += 1
-                    logger.warning("Automated script generation failed", extra={"context": {"idea_id": idea_id, "error": str(exc)}})
-                    continue
-            skipped += 1
-            continue
-
-        try:
-            ok, msg = run_automated_production_for_idea(
-                config, idea_id, require_script_approval=need_script_gate
-            )
-            if ok:
-                produced += 1
-                for p in plans:
-                    if p.get("idea_id") == idea_id:
-                        db.update_weekly_plan(config.db_path, p["id"], status="Ready for Approval")
-            else:
-                failed += 1
-                logger.warning("Automated production returned False", extra={"context": {"idea_id": idea_id, "msg": msg}})
-        except StudioError as exc:
-            failed += 1
-            logger.warning("Automated production failed", extra={"context": {"idea_id": idea_id, "error": str(exc)}})
-
-    summary = f"Produced: {produced}, Scripted (awaiting Script Approval): {scripted}, Skipped (awaiting approval): {skipped}, Failed: {failed}"
     db.log_automation_job(
         db_path=config.db_path,
         job_id="approved_production_runner",
         job_name="Approved Content Production",
         trigger_source=trigger_source,
-        status="Success" if failed == 0 else "Partial",
+        status=status,
         details=summary,
     )
     return summary
 
 
 def enqueue_due_production_jobs(config: AppConfig) -> int:
-    """Enqueue durable PipelineJob items for Topic-Approved projects ready for production."""
+    """Enqueue durable PipelineJob items for Topic-Approved projects ready for production.
+
+    AUTOMATION_MODE=manual only produces weekly-plan items you marked "auto produce";
+    AUTOMATION_MODE=paused enqueues nothing.
+    """
+    if config.automation_mode == "paused":
+        return 0
     need_script_gate = _is_script_approval_required(config.db_path)
+    auto_plan_ids = {
+        int(plan["idea_id"])
+        for plan in db.list_weekly_plans(config.db_path, limit=50)
+        if plan.get("auto_produce") and plan.get("idea_id") and plan.get("status") not in {"Completed"}
+    }
     enqueued = 0
     for idea in db.list_video_ideas(config.db_path):
         idea_id = int(idea["id"])
         if idea["current_stage"] not in {"Script", "Voiceover", "Visuals"} or idea["stage_status"] != "In Progress":
+            continue
+        if config.automation_mode == "manual" and idea_id not in auto_plan_ids:
             continue
         topic_ok, _ = db.has_stage_approval(config.db_path, idea_id, ("Topic Approval",))
         if not topic_ok:
@@ -152,6 +174,41 @@ def enqueue_due_production_jobs(config: AppConfig) -> int:
         if created:
             enqueued += 1
     return enqueued
+
+
+def queue_production_after_topic_approval(config: AppConfig, idea_id: int) -> tuple[bool, str]:
+    """Queue the automatic production pipeline right after Topic Approval and start it promptly.
+
+    AUTOMATION_MODE=paused/manual: nothing is queued (manual means you produce videos step by step).
+    The job runs in the standalone worker if one is alive, else in the in-app scheduler; production
+    always stops at Final Video Approval and never publishes on its own.
+    """
+    if config.automation_mode in {"paused", "manual"}:
+        return False, (
+            f"Automation is '{config.automation_mode}', so production was not started automatically. "
+            "Continue step by step in the Videos workspace, or set AUTOMATION_MODE=hybrid."
+        )
+    job_id, created = enqueue_job(
+        db_path=config.db_path,
+        job_type="production_pipeline",
+        idea_id=int(idea_id),
+        payload={"use_ai_for_seo": True},
+        priority=30,
+    )
+    if not created:
+        return True, f"Production for Project #{idea_id} is already queued or running (job #{job_id})."
+    if is_standalone_worker_alive(config):
+        return True, f"Production queued (job #{job_id}); the background worker will start it within seconds."
+    sched = _SCHEDULER_INSTANCE
+    if sched is not None and sched.running:
+        job = sched.get_job("approved_production_runner")
+        if job is not None:
+            job.modify(next_run_time=datetime.now(timezone.utc))
+            return True, f"Production queued (job #{job_id}) and starting now in the app."
+    return True, (
+        f"Production queued (job #{job_id}), but no worker is running. Start it with "
+        "`python -m worker.runner`, or set AUTOMATION_ENABLED=true and restart the app."
+    )
 
 
 def execute_pipeline_job(config: AppConfig, job: dict[str, Any]) -> str:
@@ -182,6 +239,9 @@ def execute_pipeline_job(config: AppConfig, job: dict[str, Any]) -> str:
         )
         if not ok:
             raise StudioError(msg)
+        for plan in db.list_weekly_plans(config.db_path, limit=50):
+            if plan.get("idea_id") == int(idea_id) and plan.get("status") != "Completed":
+                db.update_weekly_plan(config.db_path, plan["id"], status="Ready for Approval")
         return msg
 
     if jtype == "analytics_sync":
@@ -211,17 +271,43 @@ def process_queued_jobs(
     reap_expired_jobs(config.db_path)
     stats = {"completed": 0, "failed": 0}
     for _ in range(max(1, max_jobs)):
-        job = claim_next_job(config.db_path, worker_id=worker_id)
+        job = claim_next_job(config.db_path, worker_id=worker_id, lease_seconds=JOB_LEASE_SECONDS)
         if job is None:
             break
+        job_id = int(job["id"])
         try:
-            summary = execute_pipeline_job(config, job)
-            complete_job(config.db_path, int(job["id"]), details=summary)
+            with _keep_lease_alive(config, job_id, worker_id):
+                summary = execute_pipeline_job(config, job)
+            complete_job(config.db_path, job_id, details=summary, worker_id=worker_id)
             stats["completed"] += 1
         except Exception as exc:  # noqa: BLE001
-            fail_job(config.db_path, int(job["id"]), str(exc))
+            logger.exception("Pipeline job failed", extra={"context": {"job_id": job_id, "job_type": job.get("job_type")}})
+            fail_job(config.db_path, job_id, str(exc), worker_id=worker_id)
             stats["failed"] += 1
     return stats
+
+
+@contextmanager
+def _keep_lease_alive(config: AppConfig, job_id: int, worker_id: str) -> Iterator[None]:
+    """Renew a running job's lease in the background so long renders/uploads are never reaped mid-run."""
+    stop = threading.Event()
+
+    def _renew_loop() -> None:
+        while not stop.wait(LEASE_RENEW_INTERVAL_SECONDS):
+            try:
+                if not renew_job_lease(config.db_path, job_id, worker_id, lease_seconds=JOB_LEASE_SECONDS):
+                    logger.warning("Lost lease on running job", extra={"context": {"job_id": job_id}})
+                    return
+            except Exception:  # noqa: BLE001
+                logger.exception("Lease renewal failed", extra={"context": {"job_id": job_id}})
+
+    thread = threading.Thread(target=_renew_loop, name=f"lease-{job_id}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=5)
 
 
 def analytics_sync_job(config: AppConfig, trigger_source: str = "scheduler") -> str:
@@ -238,8 +324,22 @@ def analytics_sync_job(config: AppConfig, trigger_source: str = "scheduler") -> 
         )
         return msg
 
+    block = get_api_block(config, "youtube_analytics")
+    if block is not None:
+        msg = f"Skipped until {block['until']}: {API_FIX_HINTS['youtube_analytics']}"
+        db.log_automation_job(
+            db_path=config.db_path,
+            job_id="analytics_sync",
+            job_name="YouTube Analytics Sync",
+            trigger_source=trigger_source,
+            status="Skipped (API not set up)",
+            details=msg,
+        )
+        return msg
+
     try:
         rows = fetch_channel_analytics_report(config)
+        clear_api_block(config, "youtube_analytics")
         mon = run_post_publish_monitoring(config, trigger_source=trigger_source)
         msg = f"Synced {len(rows)} daily analytics row(s). {mon['message']}"
         db.log_automation_job(
@@ -252,6 +352,8 @@ def analytics_sync_job(config: AppConfig, trigger_source: str = "scheduler") -> 
         )
         return msg
     except StudioError as exc:
+        if is_permanent_api_error(exc):
+            mark_api_blocked(config, "youtube_analytics", exc)
         db.log_automation_job(
             db_path=config.db_path,
             job_id="analytics_sync",
@@ -279,18 +381,26 @@ def shorts_monitoring_job(config: AppConfig, trigger_source: str = "scheduler") 
 
 def get_scheduler(config: AppConfig, start_if_enabled: bool = False) -> BackgroundScheduler:
     """Return process-wide singleton APScheduler instance."""
-    global _SCHEDULER_INSTANCE
+    global _SCHEDULER_INSTANCE, _SCHEDULER_CONFIG
     with _SCHEDULER_LOCK:
         if _SCHEDULER_INSTANCE is None:
             _SCHEDULER_INSTANCE = BackgroundScheduler(timezone="UTC")
             _configure_default_jobs(_SCHEDULER_INSTANCE, config)
-            if start_if_enabled and config.automation_enabled and not _SCHEDULER_INSTANCE.running:
-                _SCHEDULER_INSTANCE.start()
-                logger.info("APScheduler background scheduler started")
+            _SCHEDULER_CONFIG = config
+        elif _SCHEDULER_CONFIG != config:
+            # Settings changed (e.g. after a hot reload): re-register jobs so they use the new config.
+            _configure_default_jobs(_SCHEDULER_INSTANCE, config)
+            _SCHEDULER_CONFIG = config
+        if start_if_enabled and config.automation_enabled and not _SCHEDULER_INSTANCE.running:
+            _SCHEDULER_INSTANCE.start()
+            logger.info("APScheduler background scheduler started")
         return _SCHEDULER_INSTANCE
 
 
 def _configure_default_jobs(scheduler: BackgroundScheduler, config: AppConfig) -> None:
+    # replace_existing only dedupes jobs on a started scheduler; before start() APScheduler keeps
+    # every add_job call in a pending list, so clear first to avoid piling up duplicate jobs.
+    scheduler.remove_all_jobs()
     scheduler.add_job(
         weekly_content_planner_job,
         trigger=CronTrigger(day_of_week=config.weekly_plan_day, hour=9, minute=0),

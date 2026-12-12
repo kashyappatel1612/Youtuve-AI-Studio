@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import json
+import time
 import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from config.settings import AppConfig
 from core import database as db
-from core.exceptions import StudioError
+from core.exceptions import StudioError, TTSProviderError
 from core.logger import get_logger
 from core.validators import validate_pronunciation_map, validate_tts_rate
 from services.project_service import invalidate_downstream_approvals
+from services.audio_quality_service import check_voiceover
 from services.tts_providers import (
     CURATED_VOICES,
     TTSProvider,
     TTSResult,
     extract_spoken_narration,
     get_tts_provider,
+    voice_script_mismatch_warning,
 )
 from services.transcription_service import TranscriptionResult, transcribe_mp3_to_srt
 
@@ -98,18 +102,52 @@ def generate_project_voiceover(
         mp3_path = config.audio_dir / f"idea_{idea['id']}_{slug}.mp3"
         srt_path = config.subtitles_dir / f"idea_{idea['id']}_{slug}.srt"
 
-        result = provider.synthesize(
-            text=spoken_text,
-            voice_name=voice_name,
-            speech_rate=clean_rate,
-            pitch=pitch,
-            pronunciation_map=pron_map,
-            output_mp3_path=mp3_path,
-            output_srt_path=srt_path,
+        result = None
+        last_exc: TTSProviderError | None = None
+        for attempt in range(3):  # Edge TTS is a network service: retry short outages before giving up
+            try:
+                result = provider.synthesize(
+                    text=spoken_text,
+                    voice_name=voice_name,
+                    speech_rate=clean_rate,
+                    pitch=pitch,
+                    pronunciation_map=pron_map,
+                    output_mp3_path=mp3_path,
+                    output_srt_path=srt_path,
+                )
+                break
+            except TTSProviderError as exc:
+                last_exc = exc
+                logger.warning("Voiceover attempt %s failed: %s", attempt + 1, exc)
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+        if result is None:
+            assert last_exc is not None
+            raise TTSProviderError(f"Voiceover failed after 3 attempts: {last_exc}")
+
+        is_short = str(idea.get("script_format", "")).startswith("Shorts")
+        check = check_voiceover(
+            Path(result.mp3_path), Path(result.srt_path), len(spoken_text.split()), is_short=is_short
         )
+        if check.metrics.get("duration_sec"):
+            result.duration_seconds = float(check.metrics["duration_sec"])
+        if not check.passed:
+            db.log_activity(
+                db_path=config.db_path,
+                idea_id=int(idea["id"]),
+                stage="Voiceover",
+                action="Voiceover Failed Quality Check",
+                details="; ".join(check.errors),
+            )
+            return False, "Voiceover failed its quality check: " + " ".join(check.errors), None
 
         voice_meta = next((v for v in CURATED_VOICES if v.voice_id == voice_name), None)
         language = voice_meta.language if voice_meta else result.language
+
+        quality_notes: list[str] = list(check.warnings)
+        mismatch = voice_script_mismatch_warning(voice_name, spoken_text)
+        if mismatch:
+            quality_notes.append(mismatch)
 
         db.upsert_voiceover(
             db_path=config.db_path,
@@ -137,13 +175,13 @@ def generate_project_voiceover(
             idea_id=int(idea["id"]),
             stage="Voiceover",
             action="Voiceover Synthesized",
-            details=f"{result.provider_name} ({voice_name}, rate={clean_rate}, ~{result.duration_seconds}s)",
+            details=f"{result.provider_name} ({voice_name}, rate={clean_rate}, ~{result.duration_seconds}s) "
+            f"checks={json.dumps(check.metrics)}",
         )
-        return (
-            True,
-            f"Generated MP3 ({mp3_path.name}) and SRT ({srt_path.name}) (~{result.duration_seconds}s).",
-            result,
-        )
+        message = f"Generated MP3 ({mp3_path.name}) and SRT ({srt_path.name}) (~{result.duration_seconds}s)."
+        if quality_notes:
+            message += " Note: " + " ".join(quality_notes)
+        return True, message, result
     except StudioError as exc:
         logger.warning("Voiceover generation failed", extra={"context": {"error": str(exc)}})
         return False, str(exc), None

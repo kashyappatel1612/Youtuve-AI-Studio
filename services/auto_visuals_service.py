@@ -32,6 +32,43 @@ logger = get_logger("auto_visuals")
 
 _RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
 
+# Image providers whose quota is used up for this run, mapped to a plain-language reason. Set when a
+# provider answers that there is NO quota left (Gemini free tier "limit: 0", Cloudflare's daily free
+# allocation used up). Retrying can't help, so the rest of the run skips that provider instead of
+# waiting ~10s per scene.
+_IMAGE_QUOTA_BLOCK: dict[str, str] = {}
+
+FREE_TIER_IMAGE_HINT = (
+    "Your Gemini API key has no image quota (Google's free tier allows 0 image generations). "
+    "Turn on billing for the key's project in Google AI Studio, or set up the free Cloudflare "
+    "image service (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN in .env)."
+)
+CLOUDFLARE_DAILY_LIMIT_HINT = (
+    "Cloudflare's free daily image allowance is used up; it resets every day (00:00 UTC). "
+    "Run Auto Visuals again tomorrow to replace the remaining text cards."
+)
+DEFAULT_CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+
+def _is_hard_quota_error(resp: requests.Response) -> bool:
+    """429 that means 'no quota left on this plan/day', not a short-term rate limit."""
+    if resp.status_code != 429:
+        return False
+    body = (resp.text or "").lower()
+    return (
+        "limit: 0" in body
+        or ("free_tier" in body and "exceeded your current quota" in body)
+        or "daily free allocation" in body
+    )
+
+
+def image_quota_block_reason() -> str:
+    return " ".join(dict.fromkeys(_IMAGE_QUOTA_BLOCK.values()))
+
+
+def cloudflare_image_configured() -> bool:
+    return bool(os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() and os.getenv("CLOUDFLARE_API_TOKEN", "").strip())
+
 COPYRIGHTED_CHARACTER_TERMS: tuple[str, ...] = (
     "mickey mouse",
     "minnie mouse",
@@ -117,6 +154,18 @@ REAL_PEOPLE_TERMS: tuple[str, ...] = (
 SAFETY_PROMPT_GUARDRAIL = (
     "no copyrighted characters, no real recognizable people, no celebrities, no logos, no watermarks"
 )
+# Subtitles are burned in separately, and text inside AI images usually comes out garbled.
+IMAGE_TEXT_GUARDRAIL = "no text, no letters, no captions, no UI labels"
+TEXT_CARD_PROVIDER = "studio_card"
+
+
+def is_text_card_scene(scene: dict[str, Any], known_license_source: str = "") -> bool:
+    """True when a scene's visual is the offline text-card fallback rather than a real picture/clip."""
+    return (
+        str(scene.get("provider") or "").lower() == TEXT_CARD_PROVIDER
+        or "scene card" in str(scene.get("license_source") or "").lower()
+        or "scene card" in known_license_source.lower()
+    )
 
 
 def get_project_draft_dir(config: AppConfig, idea_id: int) -> Path:
@@ -276,6 +325,20 @@ def split_srt_into_scenes(
             grouped.append({"start": round(cursor, 2), "end": end_s, "text": " ".join(w_slice) or full_text})
             cursor = end_s
 
+    # Subtitle cues skip the pauses between sentences. Each scene runs until the next one starts (the
+    # first from 0s, the last to the end of the voiceover), so the pictures last as long as the voice.
+    if grouped:
+        grouped[0]["start"] = 0.0
+        for cur, nxt in zip(grouped, grouped[1:]):
+            cur["end"] = nxt["start"]
+        audio_str = str(idea.get("voiceover_audio_path") or "").strip()
+        if audio_str and Path(audio_str).exists():
+            from services.tts_providers import measure_audio_duration
+
+            audio_len = measure_audio_duration(Path(audio_str))
+            if audio_len > float(grouped[-1]["end"]):
+                grouped[-1]["end"] = round(audio_len, 2)
+
     scenes: list[dict[str, Any]] = []
     for idx, seg in enumerate(grouped, start=1):
         start_s = round(float(seg["start"]), 2)
@@ -375,6 +438,12 @@ def _request_with_retry(
                 timeout=timeout,
             )
             elapsed_ms = int((time.monotonic() - start_ts) * 1000)
+            if _is_hard_quota_error(resp):
+                logger.warning(
+                    "API quota is zero for this key/plan; not retrying",
+                    extra={"context": {"api": api_name, "status_code": resp.status_code}},
+                )
+                resp.raise_for_status()
             if resp.status_code in _RETRYABLE_HTTP_CODES and attempt < max_retries:
                 retry_after = resp.headers.get("Retry-After", "")
                 delay = (
@@ -542,6 +611,26 @@ def enrich_scenes_with_gemini(
         out_scenes.append(updated)
 
     return out_scenes
+
+
+UNVERIFIED_LICENSE_STATUS = "Unverified"
+
+
+def _known_asset_license(config: AppConfig, idea_id: int, scene_num: int, file_path: Path) -> dict[str, Any]:
+    """Return the licence fields of the existing MediaAsset row for this scene file, if any."""
+    try:
+        target = file_path.resolve()
+    except OSError:
+        target = file_path
+    for item in db.list_media_assets(config.db_path, idea_id):
+        same_scene = item.get("scene_number") == int(scene_num)
+        try:
+            same_file = bool(item.get("file_path")) and Path(item["file_path"]).resolve() == target
+        except OSError:
+            same_file = False
+        if same_file or (same_scene and item.get("license_status")):
+            return item
+    return {}
 
 
 def _find_cached_scene_asset(assets_dir: Path, scene_num: int) -> Path | None:
@@ -719,6 +808,8 @@ def _try_gemini_imagen(
 ) -> dict[str, Any] | None:
     """Generate a single scene image using Gemini Imagen (:predict) or Gemini native image model."""
     model = (config.gemini_image_model or "gemini-3.1-flash-image").strip()
+    if f"gemini:{api_key}" in _IMAGE_QUOTA_BLOCK:
+        return None
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     try:
         if "imagen" in model.lower():
@@ -785,7 +876,64 @@ def _try_gemini_imagen(
     except requests.RequestException as exc:
         safe_err = str(exc).replace(api_key, "***")
         logger.warning("Gemini/Imagen API error", extra={"context": {"model": model, "error": safe_err}})
+        resp_obj = getattr(exc, "response", None)
+        if resp_obj is not None and _is_hard_quota_error(resp_obj):
+            _IMAGE_QUOTA_BLOCK[f"gemini:{api_key}"] = FREE_TIER_IMAGE_HINT
     return None
+
+
+def _try_cloudflare_image(prompt: str, aspect_ratio: str) -> dict[str, Any] | None:
+    """Generate one image with Cloudflare Workers AI (free daily allowance); None if unavailable.
+
+    Needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (a token with the "Workers AI" permission).
+    FLUX schnell returns a square JPEG; the renderer crops it to 16:9 / 9:16, so the prompt asks for a
+    centred subject.
+    """
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    if not (account_id and token) or f"cloudflare:{account_id}" in _IMAGE_QUOTA_BLOCK:
+        return None
+    model = os.getenv("CLOUDFLARE_IMAGE_MODEL", "").strip() or DEFAULT_CLOUDFLARE_IMAGE_MODEL
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    framing = "subject centred, important details in the middle" if aspect_ratio == "9:16" else "wide scene, subject centred"
+    try:
+        resp = _request_with_retry(
+            "POST",
+            url,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json_body={"prompt": f"{prompt}. {framing}"[:2048], "steps": 6},
+            timeout=90,
+            api_name="cloudflare_workers_ai",
+        )
+        b64 = str((resp.json().get("result") or {}).get("image") or "")
+        if not b64:
+            logger.warning("Cloudflare image response had no image", extra={"context": {"model": model}})
+            return None
+        return {
+            "bytes": base64.b64decode(b64),
+            "ext": ".jpg",
+            "asset_type": "image",
+            "license_status": "Original Creation",
+            "license_source": f"Generated via Cloudflare Workers AI ({model})",
+            "external_id": hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:12],
+            "provider": "cloudflare_ai",
+            "attribution": f"AI-generated visual ({model})",
+        }
+    except (requests.RequestException, ValueError) as exc:
+        safe_err = str(exc).replace(token, "***").replace(account_id, "<account>")
+        logger.warning("Cloudflare image API error", extra={"context": {"model": model, "error": safe_err}})
+        resp_obj = getattr(exc, "response", None)
+        if resp_obj is not None and _is_hard_quota_error(resp_obj):
+            _IMAGE_QUOTA_BLOCK[f"cloudflare:{account_id}"] = CLOUDFLARE_DAILY_LIMIT_HINT
+    return None
+
+
+def generate_ai_image(config: AppConfig, prompt: str, aspect_ratio: str, gemini_key: str = "") -> dict[str, Any] | None:
+    """One AI image from the first provider that works: Gemini (if keyed), then Cloudflare (if set up)."""
+    hit = _try_gemini_imagen(config, prompt, aspect_ratio, gemini_key) if gemini_key else None
+    if hit is None and cloudflare_image_configured():
+        hit = _try_cloudflare_image(prompt, aspect_ratio)
+    return hit
 
 
 def _sync_scene_asset_db(
@@ -849,8 +997,28 @@ def acquire_scene_visual(
     metrics.setdefault("cache_hits", 0)
     metrics.setdefault("estimated_cost_usd", 0.0)
 
-    # Cache hit check: never regenerate or re-download existing scene asset unless forced
+    metrics.setdefault("card_fallbacks", 0)
+    metrics.setdefault("cards_upgraded", 0)
+
+    orientation = "portrait" if aspect_ratio == "9:16" else "landscape"
+    pexels_key = os.getenv("PEXELS_API_KEY", "").strip() if allow_external_apis else ""
+    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip() if allow_external_apis else ""
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip() if allow_external_apis else ""
+    cloudflare_ok = allow_external_apis and cloudflare_image_configured()
+    can_get_real_visual = (visual_mode in {"ai_image", "hybrid"} and bool(gemini_key or cloudflare_ok)) or (
+        visual_mode in {"stock", "hybrid"} and bool(pexels_key or pixabay_key)
+    )
+
+    # Cache hit check: never regenerate or re-download existing scene asset unless forced.
+    # Exception: a cached text card is only a fallback, so try again for a real visual when a source
+    # is configured now (otherwise one failed run would leave the video as text slides forever).
     cached_file = None if force_regenerate else _find_cached_scene_asset(assets_dir, scene_num)
+    upgrading_card = False
+    if cached_file is not None and can_get_real_visual:
+        known_src = str(_known_asset_license(config, idea_id, scene_num, cached_file).get("license_source") or "")
+        if is_text_card_scene(scene, known_src):
+            upgrading_card = True
+            cached_file = None
     if cached_file is not None:
         metrics["cache_hits"] = int(metrics["cache_hits"]) + 1
         asset_type = "video" if cached_file.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS else "image"
@@ -859,7 +1027,16 @@ def acquire_scene_visual(
         updated["asset_type"] = asset_type
         updated["cached"] = True
         updated["provider"] = updated.get("provider") or "cached"
-        updated["license_status"] = updated.get("license_status") or "Original Creation"
+        if not updated.get("license_status"):
+            # Reuse the licence recorded when this file was first created/registered. Never assume
+            # "Original Creation" for a file whose origin we don't know (it may be someone else's image).
+            known = _known_asset_license(config, idea_id, scene_num, cached_file)
+            updated["license_status"] = known.get("license_status") or UNVERIFIED_LICENSE_STATUS
+            updated["license_source"] = updated.get("license_source") or known.get("license_source") or (
+                f"Cached file {cached_file.name}: licence not recorded - confirm it before publishing"
+            )
+            if known.get("attribution_text") and not updated.get("attribution_text"):
+                updated["attribution_text"] = known["attribution_text"]
         updated["license_source"] = updated.get("license_source") or f"Cached ({cached_file.name})"
         _sync_scene_asset_db(
             config=config,
@@ -880,10 +1057,6 @@ def acquire_scene_visual(
         if old_cached and old_cached.exists():
             old_cached.unlink(missing_ok=True)
 
-    orientation = "portrait" if aspect_ratio == "9:16" else "landscape"
-    pexels_key = os.getenv("PEXELS_API_KEY", "").strip() if allow_external_apis else ""
-    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip() if allow_external_apis else ""
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip() if allow_external_apis else ""
     keywords = list(scene.get("stock_keywords") or []) or [
         _clean_scene_keywords(scene.get("visual_prompt", ""), idea.get("title", "technology"))
     ]
@@ -901,16 +1074,20 @@ def acquire_scene_visual(
         return hit
 
     def _try_ai() -> dict[str, Any] | None:
-        if not gemini_key:
+        if not gemini_key and not cloudflare_ok:
             return None
         metrics["ai_image_calls"] = int(metrics["ai_image_calls"]) + 1
-        img_hit = _try_gemini_imagen(
+        base_prompt = scene.get("visual_prompt") or f"{scene.get('narration', '')}, {config.visual_style}"
+        img_hit = generate_ai_image(
             config,
-            prompt=scene.get("visual_prompt") or f"{scene.get('narration', '')}, {config.visual_style}",
+            prompt=(
+                f"One single cinematic still image, {orientation} composition, clear focal subject: "
+                f"{base_prompt}. {IMAGE_TEXT_GUARDRAIL}."
+            ),
             aspect_ratio=aspect_ratio,
-            api_key=gemini_key,
+            gemini_key=gemini_key,
         )
-        if img_hit is not None:
+        if img_hit is not None and img_hit.get("provider") != "cloudflare_ai":
             metrics["estimated_cost_usd"] = round(float(metrics["estimated_cost_usd"]) + 0.03, 5)
         return img_hit
 
@@ -924,6 +1101,7 @@ def acquire_scene_visual(
             result = _try_ai()
 
     if result is None and allow_card_fallback:
+        metrics["card_fallbacks"] = int(metrics["card_fallbacks"]) + 1
         width, height = (1080, 1920) if aspect_ratio == "9:16" else (1280, 720)
         brand = load_brand_profile(config.db_path)
         palette_names = list(BRAND_PALETTES.keys())
@@ -957,6 +1135,12 @@ def acquire_scene_visual(
             f"No visual asset could be obtained for Scene #{scene_num} under VISUAL_MODE={visual_mode}."
         )
 
+    if upgrading_card and result.get("provider") != TEXT_CARD_PROVIDER:
+        metrics["cards_upgraded"] = int(metrics["cards_upgraded"]) + 1
+    # Remove the old file for this scene first: a new picture may have a different extension
+    # (e.g. .jpg or .mp4 replacing a .png card) and the stale one would otherwise win the cache lookup.
+    for stale in assets_dir.glob(f"scene_{scene_num:02d}.*"):
+        stale.unlink(missing_ok=True)
     out_file = assets_dir / f"scene_{scene_num:02d}{result['ext']}"
     out_file.write_bytes(result["bytes"])
 
@@ -1025,12 +1209,27 @@ def run_auto_visuals_for_idea(
         "ai_image_calls": 0,
         "stock_api_calls": 0,
         "cache_hits": 0,
+        "card_fallbacks": 0,
+        "cards_upgraded": 0,
         "estimated_cost_usd": 0.0,
     }
 
+    _IMAGE_QUOTA_BLOCK.clear()  # re-check once per run (billing may have been turned on since)
     existing_manifest = None if force_regenerate else load_scenes_manifest(config, idea_id)
     if existing_manifest and existing_manifest.get("scenes"):
         scenes = list(existing_manifest["scenes"])
+        card_scenes = [s for s in scenes if is_text_card_scene(s)]
+        if card_scenes and allow_external_apis and os.getenv("GEMINI_API_KEY", "").strip():
+            # These scenes will be retried for real pictures: give them fresh image prompts first
+            # (old manifests may hold the raw script hint, which describes montages/logos).
+            fresh = {
+                int(s["scene_number"]): s
+                for s in enrich_scenes_with_gemini(
+                    config, idea, card_scenes, visual_style=style,
+                    usage_metrics=usage_metrics, allow_external_apis=allow_external_apis,
+                )
+            }
+            scenes = [fresh.get(int(s["scene_number"]), s) for s in scenes]
     else:
         raw_scenes = split_srt_into_scenes(idea)
         scenes = enrich_scenes_with_gemini(
@@ -1122,8 +1321,33 @@ def run_auto_visuals_for_idea(
         "scenes": acquired_scenes,
         "safety_flagged_count": safety_count,
         "usage_metrics": usage_metrics,
-        "message": f"Auto Visuals ready: {len(acquired_scenes)} scene(s) saved to {scenes_json_path}.",
+        "message": _auto_visuals_summary(acquired_scenes, usage_metrics, mode),
     }
+
+
+def _auto_visuals_summary(scenes: list[dict[str, Any]], metrics: dict[str, Any], mode: str) -> str:
+    """Plain summary that says clearly when scenes are only text cards, and why."""
+    total = len(scenes)
+    cards = sum(1 for s in scenes if is_text_card_scene(s))
+    msg = f"Auto Visuals ready: {total - cards} of {total} scene(s) have real pictures or clips."
+    if metrics.get("cards_upgraded"):
+        msg += f" Replaced {metrics['cards_upgraded']} old text card(s) with real visuals."
+    if cards:
+        has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip()) or cloudflare_image_configured()
+        has_stock = bool(os.getenv("PEXELS_API_KEY", "").strip() or os.getenv("PIXABAY_API_KEY", "").strip())
+        if mode == "stock" and not has_stock:
+            why = "VISUAL_MODE=stock but no PEXELS_API_KEY or PIXABAY_API_KEY is set."
+        elif not has_gemini and not has_stock:
+            why = (
+                "No image source is configured: set up Cloudflare (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN), "
+                "GEMINI_API_KEY with billing, or PEXELS_API_KEY / PIXABAY_API_KEY in .env."
+            )
+        elif image_quota_block_reason() and not has_stock:
+            why = image_quota_block_reason()
+        else:
+            why = "The image/stock request failed for those scenes (see logs/studio.log); run Auto Visuals again to retry them."
+        msg += f" {cards} scene(s) are plain text cards. {why}"
+    return msg
 
 
 def regenerate_single_scene_visual(

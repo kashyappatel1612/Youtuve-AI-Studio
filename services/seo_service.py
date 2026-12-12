@@ -27,6 +27,140 @@ _CLICKBAIT_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# YouTube ignores EVERY hashtag on a video whose title + description carry more than this many.
+YOUTUBE_MAX_HASHTAGS = 15
+# Only the first 3 hashtags are shown above the title; a few focused ones beat a long list.
+RECOMMENDED_MAX_HASHTAGS = 5
+_HASHTAG_RE = re.compile(r"#(\w+)", re.UNICODE)
+# Generic tags that say nothing about the topic: they don't help discovery and can read as spam.
+_LOW_VALUE_HASHTAGS = frozenset({"viral", "trending", "fyp", "foryou", "foryoupage", "explore", "viralvideo", "trend"})
+
+
+def normalize_hashtags(raw: str, is_short: bool = False, limit: int = RECOMMENDED_MAX_HASHTAGS) -> str:
+    """Clean a hashtag list: valid #words only, deduplicated (case-insensitive), at most `limit`.
+
+    Accepts '#AI #Tech', 'AI, Tech' or mixed input. For Shorts, #Shorts is kept inside the limit.
+    """
+    candidates = _HASHTAG_RE.findall(raw or "")
+    if not candidates:
+        candidates = [re.sub(r"\W", "", w) for w in re.split(r"[,\s]+", raw or "")]
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for word in candidates:
+        if not word or word.isdigit() or word.lower() in seen or word.lower() in _LOW_VALUE_HASHTAGS:
+            continue
+        seen.add(word.lower())
+        cleaned.append(word[:50])
+    if is_short and "shorts" not in seen:
+        cleaned = cleaned[: max(limit - 1, 0)] + ["Shorts"]
+    return " ".join(f"#{w}" for w in cleaned[:limit])
+
+
+def count_hashtags(text: str) -> int:
+    return len(_HASHTAG_RE.findall(text or ""))
+
+
+def build_final_description(description: str, hashtags: str) -> str:
+    """Description exactly as uploaded: the saved hashtags are appended if they aren't in it yet."""
+    desc = (description or "").strip()
+    present = {h.lower() for h in _HASHTAG_RE.findall(desc)}
+    missing = [f"#{h}" for h in _HASHTAG_RE.findall(hashtags or "") if h.lower() not in present]
+    if missing:
+        desc = f"{desc}\n\n{' '.join(missing)}".strip()
+    return desc[:5000]
+
+
+_TITLE_STOPWORDS = frozenset(
+    "a an the and or but of to in on for with from by at as is are was were be this that it its your you "
+    "how what why when which who into about every should can will just hai ka ki ke se mein aur".split()
+)
+_CURIOSITY_WORDS = frozenset(
+    "why how kya kaise kyun mistake mistakes truth real vs secretly actually nobody stop never before after "
+    "without wrong hidden finally".split()
+)
+_BENEFIT_WORDS = frozenset("free fast easy simple best new better faster cheaper step guide save earn".split())
+
+
+@dataclass
+class TitleScore:
+    title: str
+    score: int
+    reasons: list[str] = field(default_factory=list)
+
+
+def main_keyword_for_titles(titles: list[str], fallback: str = "") -> str:
+    """The keyword most title options agree on (a good proxy for the search term the video targets)."""
+    counts: dict[str, int] = {}
+    for title in titles:
+        for word in set(re.findall(r"[A-Za-z0-9]+", title.lower())):
+            if len(word) > 1 and word not in _TITLE_STOPWORDS:
+                counts[word] = counts.get(word, 0) + 1
+    if not counts:
+        return fallback.lower()
+    best = max(counts.items(), key=lambda kv: (kv[1], len(kv[0])))
+    return best[0] if best[1] > 1 or not fallback else fallback.lower()
+
+
+def score_title(title: str, keyword: str = "", is_short: bool = False) -> TitleScore:
+    """Score a title 0-100 on what drives clicks from search and the home feed, with reasons."""
+    clean = (title or "").strip()
+    reasons: list[str] = []
+    score = 50
+    ideal = 55 if is_short else 65
+    length = len(clean)
+    if 25 <= length <= ideal:
+        score += 15
+        reasons.append(f"Good length ({length} chars) - fully visible on phones")
+    elif length > ideal:
+        score -= min(25, (length - ideal) // 2 + 5)
+        reasons.append(f"Long ({length} chars): phones cut it after about {ideal}")
+    else:
+        score -= 10
+        reasons.append("Very short: add the benefit or result")
+
+    lower = clean.lower()
+    kw = keyword.strip().lower()
+    if kw:
+        pos = lower.find(kw)
+        if 0 <= pos < 40:
+            score += 15
+            reasons.append(f"Main keyword '{keyword}' near the start")
+        elif pos >= 40:
+            score += 5
+            reasons.append(f"Keyword '{keyword}' is late; move it earlier")
+        else:
+            score -= 10
+            reasons.append(f"Missing main keyword '{keyword}'")
+
+    words = set(re.findall(r"[a-z]+", lower))
+    if re.search(r"\d", clean):
+        score += 8
+        reasons.append("Specific number")
+    if "?" in clean or words & _CURIOSITY_WORDS:
+        score += 7
+        reasons.append("Creates curiosity")
+    if words & _BENEFIT_WORDS:
+        score += 5
+        reasons.append("Clear benefit")
+    caps = [w for w in re.findall(r"\b[A-Z]{4,}\b", clean)]
+    if len(caps) >= 2:
+        score -= 10
+        reasons.append("Too many ALL-CAPS words")
+    if any(p.search(clean) for p in _CLICKBAIT_PATTERNS):
+        score -= 25
+        reasons.append("Clickbait phrasing (can hurt reach and trust)")
+    return TitleScore(title=clean, score=max(0, min(100, score)), reasons=reasons)
+
+
+def rank_titles(titles: list[str], keyword: str = "", is_short: bool = False) -> list[TitleScore]:
+    """Deduplicate and sort title options best-first."""
+    unique = list(dict.fromkeys(t.strip() for t in titles if t and t.strip()))
+    kw = keyword or main_keyword_for_titles(unique)
+    scored = [score_title(t, kw, is_short) for t in unique]
+    # Stable sort keeps the original order between equal scores.
+    return sorted(scored, key=lambda ts: -ts.score)
+
+
 @dataclass
 class SEOPackage:
     """Complete YouTube SEO metadata bundle grounded in actual video content."""
@@ -37,6 +171,40 @@ class SEOPackage:
     tags: str
     hashtags: str
     chapters: str
+    keywords: str = ""  # main search keyword first, then related phrases (comma-separated)
+    pinned_comment: str = ""  # suggested first comment to pin after upload
+    thumbnail_text: str = ""  # 2-4 words for the thumbnail that complement (not repeat) the title
+
+
+def seo_extras(pkg: "SEOPackage") -> dict[str, str]:
+    """The newer SEO fields, ready to pass to save_seo_package(**seo_extras(pkg))."""
+    return {
+        "seo_keywords": pkg.keywords,
+        "seo_pinned_comment": pkg.pinned_comment,
+        "seo_thumbnail_text": pkg.thumbnail_text,
+    }
+
+
+def _pinned_comment(language_key: str, topic: str) -> str:
+    topic = topic.strip().rstrip(".?!")[:70]
+    if language_key == "Hindi":
+        return f"{topic} पर आपका क्या अनुभव है? कमेंट में बताइए, और अगला वीडियो किस पर चाहिए? 👇"
+    if language_key == "English":
+        return f"What's your experience with {topic}? Tell me in the comments, and what should the next video cover? 👇"
+    return f"{topic} ke baare mein aapka kya experience hai? Comment mein batao, aur next video kis topic par chahiye? 👇"
+
+
+def _filter_relevant_hashtags(hashtags: str, idea: dict[str, Any], extra_context: str = "") -> tuple[str, list[str]]:
+    """Drop hashtags that the video doesn't cover. Returns (kept hashtags, dropped)."""
+    from services.content_checks_service import irrelevant_hashtags
+
+    context = " ".join([
+        str(idea.get("title") or ""), str(idea.get("category") or ""), str(idea.get("notes") or ""),
+        str(idea.get("script_draft") or "")[:6000], extra_context,
+    ])
+    dropped = irrelevant_hashtags(hashtags, context)
+    kept = " ".join(t for t in hashtags.split() if t not in dropped)
+    return kept, dropped
 
 
 @dataclass
@@ -150,10 +318,17 @@ def validate_seo_quality(
     else:
         checks.append({"Check": "Tags", "Status": "PASS", "Details": f"{len(tags_clean)}/500 chars"})
 
-    # Hashtags check
+    # Hashtags check: count what YouTube will actually see (title + final description).
     hashtag_list = re.findall(r"#\w+", seo_hashtags or "")
-    if len(hashtag_list) > 15:
-        warnings.append("Too many hashtags (>15). YouTube recommends 3-5 focused hashtags.")
+    uploaded_count = count_hashtags(title_clean) + count_hashtags(build_final_description(desc_clean, seo_hashtags))
+    if uploaded_count > YOUTUBE_MAX_HASHTAGS:
+        errors.append(
+            f"{uploaded_count} hashtags in title + description: YouTube ignores ALL hashtags above "
+            f"{YOUTUBE_MAX_HASHTAGS}. Keep 3-5 focused ones."
+        )
+        checks.append({"Check": "Hashtags", "Status": "FAIL", "Details": f"{uploaded_count} hashtags"})
+    elif len(hashtag_list) > RECOMMENDED_MAX_HASHTAGS:
+        warnings.append("More than 5 hashtags. Only the first 3 show above the title; keep 3-5 focused ones.")
         checks.append({"Check": "Hashtags", "Status": "WARN", "Details": f"{len(hashtag_list)} hashtags"})
     elif not hashtag_list:
         warnings.append("Add 3-5 focused hashtags (e.g., #AI #Technology).")
@@ -179,6 +354,9 @@ def validate_seo_quality(
 
 def generate_local_seo_package(idea: dict[str, Any]) -> SEOPackage:
     """Create a grounded, non-clickbait SEO package directly from project records."""
+    from core.languages import language_for_idea
+
+    lang = language_for_idea(idea).key
     base_title = (idea.get("title") or "Video Guide").strip()[:90]
     category = (idea.get("category") or "AI").strip()
     audience = (idea.get("target_audience") or "learners and creators").strip()
@@ -189,20 +367,27 @@ def generate_local_seo_package(idea: dict[str, Any]) -> SEOPackage:
         base_title[:100],
         f"{base_title[:75]} ({category} Guide)"[:100],
         f"{category} Explained: {base_title[:75]}"[:100],
-        f"How {base_title[:78]} Works (Hinglish)"[:100],
+        f"How {base_title[:78]} Works" + (f" ({lang})" if lang != "English" else ""),
     ]
-    # Deduplicate preserving order
-    unique_titles = list(dict.fromkeys(title_options))
+    title_options = [t[:100] for t in title_options]
+    unique_titles = [
+        ts.title
+        for ts in rank_titles(title_options, keyword=category, is_short=idea.get("script_format") == "Shorts (30-60s)")
+    ]
 
     clean_cat_tag = re.sub(r"[^a-zA-Z0-9]", "", category) or "Tech"
-    hashtags = f"#{clean_cat_tag} #Hinglish #YouTubeIndia #Learning"
-    if idea.get("script_format") == "Shorts (30-60s)":
-        hashtags += " #Shorts"
+    title_tag = "".join(w.capitalize() for w in re.findall(r"[A-Za-z0-9]+", base_title)[:3])
+    lang_tag = f" #{lang}" if lang != "English" else ""
+    hashtags = normalize_hashtags(
+        f"#{clean_cat_tag} #{title_tag}{lang_tag}",
+        is_short=idea.get("script_format") == "Shorts (30-60s)",
+    )
 
-    desc_parts = [
-        f"Is video mein hum detail mein samjhenge: {base_title}.",
-        f"Target audience: {audience}.",
-    ]
+    intro = {
+        "Hindi": f"इस वीडियो में: {base_title}।",
+        "English": f"In this video: {base_title}.",
+    }.get(lang, f"Is video mein hum detail mein samjhenge: {base_title}.")
+    desc_parts = [intro, f"Target audience: {audience}."]
     if notes:
         desc_parts.append(f"Overview: {notes[:400]}")
     if chapters:
@@ -217,13 +402,16 @@ def generate_local_seo_package(idea: dict[str, Any]) -> SEOPackage:
     desc_parts.extend(["", hashtags])
     description = "\n".join(desc_parts).strip()
 
+    main_kw = main_keyword_for_titles([base_title], category)
     keywords = [
+        main_kw.lower(),
         category.lower(),
-        "hinglish",
+        *([lang.lower()] if lang != "English" else []),
         "explained",
         *[w.lower().strip(".,:!?") for w in base_title.split()[:5] if len(w) > 3],
     ]
-    tags = ", ".join(dict.fromkeys(keywords))[:500]
+    tags = ", ".join(dict.fromkeys(k for k in keywords if k))[:500]
+    from services.thumbnail_service import short_hook_from_title
 
     return SEOPackage(
         title_suggestions=unique_titles,
@@ -232,6 +420,9 @@ def generate_local_seo_package(idea: dict[str, Any]) -> SEOPackage:
         tags=tags,
         hashtags=hashtags,
         chapters=chapters,
+        keywords=", ".join(dict.fromkeys(k for k in (main_kw.lower(), category.lower()) if k))[:300],
+        pinned_comment=_pinned_comment(lang, base_title),
+        thumbnail_text=short_hook_from_title(base_title)[:80],
     )
 
 
@@ -248,6 +439,9 @@ def generate_ai_seo_package(
         provider_override=provider_override,
         model_override=model_override,
     )
+    from core.languages import language_for_idea
+
+    lang = language_for_idea(idea)
     baseline_chapters = build_chapter_timestamps(idea)
     script_excerpt = (idea.get("script_draft") or "")[:2500]
     refs = idea.get("research_references") or []
@@ -262,6 +456,7 @@ def generate_ai_seo_package(
 - Working Title: {idea.get('title', '')}
 - Category: {idea.get('category', 'AI')}
 - Format: {idea.get('script_format', 'Long-form (5-10m)')}
+- Video language: {lang.label} (write the description and pinned comment in this language; titles may mix in the English search terms people type)
 - Audience: {idea.get('target_audience', '')}
 - Research Notes: {idea.get('notes', '')}
 - Script Excerpt:
@@ -273,12 +468,16 @@ def generate_ai_seo_package(
 
 Return JSON:
 {{
-  "title_suggestions": ["4 to 5 distinct honest titles <= 95 chars"],
-  "description": "Engaging natural-keyword description grounded in the video content (include summary + key takeaways)",
-  "tags": "comma, separated, relevant, tags, under 450 chars",
-  "hashtags": "#Tag1 #Tag2 #Tag3",
-  "chapters": "Use/refine the baseline 00:00 chapters for long-form, or empty string for Shorts"
-}}"""
+  "title_suggestions": ["4 to 5 distinct honest titles: main search keyword in the first 40 characters, a clear benefit or curiosity gap that the video really delivers, under 60 characters for Shorts and under 70 for long-form"],
+  "description": "First 2 lines (shown in search) must state the payoff and contain the main keyword. Then summary + key takeaways in natural language",
+  "tags": "comma, separated: exact main keyword, close variants, Hinglish and English spellings people search, under 450 chars",
+  "hashtags": "3 to 5 hashtags, most important first (only the first 3 appear above the title): 1 broad topic tag + 2-3 specific tags people actually search for this topic. No generic spam like #viral #trending #fyp",
+  "chapters": "Use/refine the baseline 00:00 chapters for long-form, or empty string for Shorts",
+  "keywords": "main search keyword first, then 3-5 related phrases people search, comma-separated",
+  "pinned_comment": "one friendly question in the video's language that invites viewers to share their own experience with this topic or suggest the next video. No links, no asking for likes or subscribes",
+  "thumbnail_text": "2-4 punchy words for the thumbnail that add curiosity and do NOT repeat the title. Roman (English) letters only, even for Hindi videos"
+}}
+Every hashtag, tag and keyword must be about what this script actually covers: no unrelated trending names or topics."""
 
     raw = provider.generate(system_prompt=system_prompt, user_prompt=user_prompt, json_mode=True, temperature=0.45)
     parsed = parse_json_response(raw)
@@ -287,19 +486,35 @@ Return JSON:
     titles = [str(t).strip()[:100] for t in raw_titles if str(t).strip()]
     if not titles:
         raise AIProviderError("AI provider did not return any title_suggestions.")
+    titles = [ts.title for ts in rank_titles(titles, is_short=idea.get("script_format") == "Shorts (30-60s)")]
 
     chapters = str(parsed.get("chapters") or baseline_chapters).strip()
     if idea.get("script_format") != "Shorts (30-60s)" and chapters and not chapters.startswith("00:00"):
         chapters = baseline_chapters
 
-    hashtags = str(parsed.get("hashtags") or "").strip()[:300]
+    is_short = idea.get("script_format") == "Shorts (30-60s)"
+    keywords = str(parsed.get("keywords") or "").strip()[:300]
+    raw_hashtags = normalize_hashtags(str(parsed.get("hashtags") or ""), is_short=False, limit=8)
+    kept, dropped = _filter_relevant_hashtags(raw_hashtags, idea, extra_context=" ".join(titles) + " " + keywords)
+    if dropped:
+        logger.info("Dropped off-topic hashtags", extra={"context": {"idea_id": idea.get("id"), "dropped": dropped}})
+    if not kept.strip():
+        kept = generate_local_seo_package(idea).hashtags
+    hashtags = normalize_hashtags(kept, is_short=is_short)
     description = str(parsed.get("description") or "").strip()
     if chapters and chapters not in description:
         description = f"{description}\n\nChapters:\n{chapters}".strip()
-    if hashtags and hashtags not in description:
-        description = f"{description}\n\n{hashtags}".strip()
+    description = build_final_description(description, hashtags)
 
     tags = str(parsed.get("tags") or "").strip()[:500]
+    thumb_text = " ".join(re.sub(r"[\u0900-\u097f]+", " ", str(parsed.get("thumbnail_text") or "")).split())
+    if not thumb_text or len(thumb_text.split()) > 5:
+        from services.thumbnail_service import short_hook_from_title
+
+        thumb_text = short_hook_from_title(titles[0])
+    pinned = str(parsed.get("pinned_comment") or "").strip()
+    if not pinned or re.search(r"https?://|www\.", pinned):
+        pinned = _pinned_comment(lang.key, str(idea.get("title") or titles[0]))
     return SEOPackage(
         title_suggestions=titles[:5],
         selected_title=titles[0],
@@ -307,6 +522,9 @@ Return JSON:
         tags=tags,
         hashtags=hashtags,
         chapters=chapters,
+        keywords=keywords or main_keyword_for_titles(titles, str(idea.get("category") or "")),
+        pinned_comment=pinned[:500],
+        thumbnail_text=thumb_text[:80],
     )
 
 
@@ -320,8 +538,11 @@ def save_seo_package(
     seo_chapters: str = "",
     title_suggestions: list[str] | None = None,
     reset_preview_approval: bool = True,
+    seo_keywords: str | None = None,
+    seo_pinned_comment: str | None = None,
+    seo_thumbnail_text: str | None = None,
 ) -> tuple[bool, str]:
-    """Validate and persist SEO metadata fields to SQLite."""
+    """Validate and persist SEO metadata fields to SQLite (None = keep the stored value)."""
     try:
         cleaned = validate_seo_metadata(
             seo_title=seo_title,
@@ -336,6 +557,12 @@ def save_seo_package(
             "seo_hashtags": clean_hashtags,
             "seo_chapters": clean_chapters,
         }
+        if seo_keywords is not None:
+            updates["seo_keywords"] = validate_optional_text(seo_keywords, "Keywords", max_length=300)
+        if seo_pinned_comment is not None:
+            updates["seo_pinned_comment"] = validate_optional_text(seo_pinned_comment, "Pinned comment", max_length=500)
+        if seo_thumbnail_text is not None:
+            updates["seo_thumbnail_text"] = validate_optional_text(seo_thumbnail_text, "Thumbnail text", max_length=80)
         if title_suggestions is not None:
             updates["seo_title_options_json"] = json.dumps(
                 [t[:100] for t in title_suggestions if t.strip()], ensure_ascii=False

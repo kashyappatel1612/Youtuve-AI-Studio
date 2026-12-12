@@ -7,14 +7,17 @@ from typing import Any
 
 import streamlit as st
 
+from core.validators import safe_upload_name
 from config.settings import AppConfig
 from core import database as db
 from services.project_service import move_project_stage
+from core.languages import language_for_idea, recommended_voice
 from services.tts_providers import CURATED_VOICES
 
 TTS_RATES: tuple[str, ...] = ("-15%", "-10%", "-5%", "+0%", "+5%", "+10%", "+15%", "+20%")
 from services.voiceover_service import generate_project_voiceover, import_and_transcribe_voiceover
 from ui.pages.workspace._common import (
+    render_production_busy_notice,
     advance_to_step,
     handle_step_error,
     invalidate_if_edited_after_approval,
@@ -32,6 +35,8 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
     srt_path = Path(idea.get("voiceover_subtitle_path") or "") if idea.get("voiceover_subtitle_path") else None
     has_audio = bool(audio_path and audio_path.exists())
 
+    busy = render_production_busy_notice(config, idea_id)
+
     with st.container(border=True):
         gen_clicked = render_step_card_header(
             3,
@@ -39,13 +44,20 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             "Pick a voice and generate audio + subtitles.",
             cta_label="Generate voiceover",
             cta_key=f"ws_vo_gen_{idea_id}",
+            cta_disabled=busy,
         )
 
         col_l, col_r = st.columns([1.2, 1.4])
         with col_l:
             voice_ids = [v.voice_id for v in CURATED_VOICES]
             voice_labels = {v.voice_id: v.display_name for v in CURATED_VOICES}
-            cur_voice = str(drafts.get("voice") or idea.get("voiceover_voice") or config.tts_default_voice)
+            video_lang = language_for_idea(idea)
+            # Default to a voice that suits the video's language; a voice you picked yourself is kept.
+            # idea["voiceover_voice"] is only real once a voiceover exists (otherwise it's a placeholder).
+            used_voice = idea.get("voiceover_voice") if idea.get("voiceover_audio_path") else ""
+            cur_voice = str(
+                drafts.get("voice") or used_voice or recommended_voice(video_lang.key, config.tts_default_voice)
+            )
             if cur_voice not in voice_ids:
                 cur_voice = voice_ids[0]
             voice_val = st.selectbox(
@@ -55,6 +67,11 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 format_func=lambda vid: voice_labels.get(vid, vid),
                 key=f"ws_vo_voice_{idea_id}",
             )
+            if voice_val not in video_lang.voices:
+                st.caption(
+                    f":orange[This video is in {video_lang.key}; "
+                    f"{voice_labels.get(video_lang.voices[0], video_lang.voices[0])} usually sounds better.]"
+                )
 
             rate_list = list(TTS_RATES)
             cur_rate = str(drafts.get("rate") or idea.get("voiceover_rate") or config.tts_default_rate)
@@ -70,7 +87,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 )
                 uploaded_mp3 = st.file_uploader("Or import custom MP3", type=["mp3"], key=f"ws_vo_up_{idea_id}")
                 if uploaded_mp3 is not None and st.button("Import MP3 & transcribe", key=f"ws_vo_imp_{idea_id}"):
-                    tmp_mp3 = config.audio_dir / f"upload_{idea_id}_{uploaded_mp3.name}"
+                    tmp_mp3 = config.audio_dir / f"upload_{idea_id}_{safe_upload_name(uploaded_mp3.name)}"
                     tmp_mp3.parent.mkdir(parents=True, exist_ok=True)
                     tmp_mp3.write_bytes(uploaded_mp3.getbuffer())
                     ok_i, msg_i, _ = import_and_transcribe_voiceover(config, idea, tmp_mp3)
@@ -87,7 +104,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             if sync_step_draft(idea, config.db_path, "Voiceover", {"voice": voice_val, "rate": rate_val, "pronunciation": pron_map}):
                 st.caption(":green[Draft saved]")
 
-            if gen_clicked:
+            if gen_clicked and not busy:
                 with st.spinner("Generating voiceover MP3 + SRT..."):
                     try:
                         ok_v, msg_v, _ = generate_project_voiceover(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ from services.orchestrator_service import (
 from services.project_service import move_project_stage, submit_approval_decision
 from services.tts_providers import EdgeTTSProvider, TTSProvider, TTSResult, VoiceProfile, build_fallback_srt
 from worker.runner import run_worker_tick
+from tests.render_fakes import fake_rendering, write_test_voice
 
 
 class _HybridAIStub(AIProvider):
@@ -104,9 +106,9 @@ class _HybridTTSStub(TTSProvider):
     ) -> TTSResult:
         output_mp3_path.parent.mkdir(parents=True, exist_ok=True)
         output_srt_path.parent.mkdir(parents=True, exist_ok=True)
-        output_mp3_path.write_bytes(b"ID3hybrid")
         srt_text, dur = build_fallback_srt(text)
         output_srt_path.write_text(srt_text, encoding="utf-8")
+        write_test_voice(output_mp3_path, srt_text)
         return TTSResult(
             provider_name="edge_tts",
             voice_name=voice_name,
@@ -224,14 +226,15 @@ class TestJobQueueAndWorker(unittest.TestCase):
         move_project_stage(self.db_path, idea_id, "Topic Approval", ffmpeg_enabled=False)
         submit_approval_decision(self.db_path, idea_id, "Topic Approval", "Approved", "Go", ffmpeg_enabled=False)
 
-        ok, msg = run_automated_production_for_idea(
-            self.config,
-            idea_id,
-            tts_provider_instance=_HybridTTSStub(),
-            ai_provider_instance=_HybridAIStub(),
-            use_ai_for_seo=True,
-            require_script_approval=False,
-        )
+        with fake_rendering():
+            ok, msg = run_automated_production_for_idea(
+                dataclasses.replace(self.config, ffmpeg_enabled=True),
+                idea_id,
+                tts_provider_instance=_HybridTTSStub(),
+                ai_provider_instance=_HybridAIStub(),
+                use_ai_for_seo=True,
+                require_script_approval=False,
+            )
         self.assertTrue(ok, msg=msg)
 
         final_idea = db.get_video_idea(self.db_path, idea_id)

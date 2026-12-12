@@ -104,6 +104,33 @@ def enqueue_job(
     return job_id, True
 
 
+def get_running_job_for_idea(
+    db_path: Path,
+    idea_id: int,
+    job_types: tuple[str, ...] = ("production_pipeline",),
+) -> dict[str, Any] | None:
+    """The job currently running for a video (e.g. automatic production), or None."""
+    with db.session_scope(db_path) as session:
+        job = session.execute(
+            select(PipelineJob)
+            .where(
+                PipelineJob.idea_id == int(idea_id),
+                PipelineJob.job_type.in_(list(job_types)),
+                PipelineJob.status == "running",
+            )
+            .order_by(PipelineJob.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if job is None:
+            return None
+        return {
+            "id": int(job.id),
+            "job_type": job.job_type,
+            "started_at": job.started_at,
+            "lease_expires_at": job.lease_expires_at,
+        }
+
+
 def claim_next_job(
     db_path: Path,
     worker_id: str | None = None,
@@ -172,11 +199,20 @@ def renew_job_lease(
         return True
 
 
-def complete_job(db_path: Path, job_id: int, details: str = "") -> bool:
-    """Mark a running job as completed."""
+def complete_job(db_path: Path, job_id: int, details: str = "", worker_id: str | None = None) -> bool:
+    """Mark a running job as completed.
+
+    When `worker_id` is given, only the worker that still holds the lease may complete the job.
+    """
     with db.session_scope(db_path) as session:
         job = session.get(PipelineJob, job_id)
         if job is None:
+            return False
+        if worker_id is not None and job.locked_by and job.locked_by != worker_id:
+            logger.warning(
+                "Ignoring completion from a worker that no longer holds the lease",
+                extra={"context": {"job_id": job_id, "worker_id": worker_id, "locked_by": job.locked_by}},
+            )
             return False
         job.status = "completed"
         job.finished_at = utc_now()
@@ -191,6 +227,7 @@ def fail_job(
     job_id: int,
     error_message: str,
     backoff_seconds: int = 30,
+    worker_id: str | None = None,
 ) -> str:
     """Re-queue a failed job with backoff or move to dead_letter when max_attempts exhausted."""
     now = utc_now()
@@ -198,6 +235,8 @@ def fail_job(
         job = session.get(PipelineJob, job_id)
         if job is None:
             return "missing"
+        if worker_id is not None and job.locked_by and job.locked_by != worker_id:
+            return "not_owner"
         job.last_error = (error_message or "")[:2000]
         job.locked_by = ""
         job.locked_at = None

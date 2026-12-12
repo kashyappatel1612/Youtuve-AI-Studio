@@ -2,32 +2,27 @@
 
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Callable, TypeVar
 
-from PIL import Image, ImageDraw
 
 from config.settings import AppConfig
 from core import database as db
-from core.exceptions import (
-    AIProviderError,
-    StudioError,
-    TTSProviderError,
-    WorkflowPolicyError,
-)
+from core.exceptions import AIProviderError, TTSProviderError, WorkflowPolicyError
 from core.logger import get_logger
 from services.ai_providers import AIProvider
 from services.auto_visuals_service import run_auto_visuals_for_idea
 from services.project_service import _is_script_approval_required, move_project_stage
 from services.quality_audit_service import run_quality_audit
+from core.languages import language_for_idea, recommended_voice
 from services.script_agent import generate_hinglish_script, save_generated_script
 from services.seo_service import (
     confirm_metadata_preview,
     generate_ai_seo_package,
     generate_local_seo_package,
     save_seo_package,
+    seo_extras,
 )
 from services.shorts_optimizer_service import is_shorts_project, optimize_shorts_project
 from services.thumbnail_service import create_thumbnail_variations
@@ -94,31 +89,6 @@ def run_step_with_retries(
             raise
     assert last_exc is not None
     raise last_exc
-
-
-def _create_default_original_scene_visual(config: AppConfig, idea: dict[str, Any]) -> None:
-    """Generate a clean original branded visual card in content/assets/ when none exist yet."""
-    is_shorts = idea.get("script_format") == "Shorts (30-60s)"
-    w, h = (1080, 1920) if is_shorts else (1280, 720)
-    img = Image.new("RGB", (w, h), (18, 28, 48))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([40, 40, w - 40, h - 40], outline=(245, 158, 11), width=6)
-    tmp_path = config.assets_dir / f"_gen_scene_{idea['id']}.png"
-    tmp_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(tmp_path, format="PNG")
-    raw = tmp_path.read_bytes()
-    tmp_path.unlink(missing_ok=True)
-
-    save_uploaded_authorized_asset(
-        config=config,
-        idea_id=int(idea["id"]),
-        filename=f"original_scene_{idea['id']}.png",
-        raw_bytes=raw,
-        asset_type="image",
-        license_status="Original Creation",
-        rights_notes="Studio-generated original background visual",
-        scene_number=1,
-    )
 
 
 def create_weekly_plan_slot(
@@ -220,7 +190,7 @@ def run_automated_script_for_idea(
             if not ok_s:
                 raise AIProviderError(msg_s)
 
-        run_step_with_retries(config, idea_id, "Script", "AI Hinglish Script", _do_script)
+        run_step_with_retries(config, idea_id, "Script", f"AI {language_for_idea(idea).key} Script", _do_script)
 
     need_script_gate = _is_script_approval_required(config.db_path, require_script_approval)
     if need_script_gate:
@@ -318,7 +288,10 @@ def run_automated_production_for_idea(
             ok_vo, msg_vo, _ = generate_project_voiceover(
                 config=config,
                 idea=idea,
-                voice_name=idea.get("voiceover_voice") or config.tts_default_voice,
+                # A voice that can read the script's language (e.g. a Hindi voice for Devanagari).
+                voice_name=recommended_voice(
+                    language_for_idea(idea).key, idea.get("voiceover_voice") or config.tts_default_voice
+                ),
                 speech_rate=idea.get("voiceover_rate") or config.tts_default_rate,
                 provider_instance=tts_provider_instance,
             )
@@ -359,7 +332,7 @@ def run_automated_production_for_idea(
         require_script_approval=need_script_gate,
     )
     aspect = "9:16" if (idea.get("script_format") == "Shorts (30-60s)" or idea.get("target_format") == "Shorts (30-60s)") else "16:9"
-    resolution = "1080x1920" if aspect == "9:16" else "1280x720"
+    resolution = "1080x1920" if aspect == "9:16" else "1920x1080"
     ok_plan, msg_plan, _, report = save_production_plan(
         config=config,
         idea=idea,
@@ -371,6 +344,22 @@ def run_automated_production_for_idea(
     if not ok_plan or not report.passed:
         return False, f"Video validation failed: {msg_plan} ({'; '.join(report.errors)})"
 
+    if not config.ffmpeg_enabled:
+        reason = (
+            "Video rendering is turned off (FFMPEG_ENABLED=false), so no MP4 was made and the project "
+            "stopped before Final Video Approval. Set FFMPEG_ENABLED=true (the built-in PyAV renderer "
+            "does not need ffmpeg.exe), or render the export package elsewhere and attach the MP4 in Videos > Video."
+        )
+        db.update_video_idea_fields(config.db_path, idea_id, stage_status="Blocked")
+        db.log_activity(
+            db_path=config.db_path,
+            idea_id=idea_id,
+            stage="Video Rendering",
+            action="Automation Stopped (No Video)",
+            details=reason,
+        )
+        return False, reason
+
     if config.ffmpeg_enabled:
         if used_auto_visuals:
             ok_asm, msg_asm, _ = assemble_auto_visuals_video(
@@ -381,6 +370,7 @@ def run_automated_production_for_idea(
                 flag_for_approval=False,
             )
             if not ok_asm:
+                db.update_video_idea_fields(config.db_path, idea_id, stage_status="Blocked")
                 return False, f"Auto Visuals assembly failed: {msg_asm}"
         else:
             ok_prev, msg_prev, _ = render_video_artifact(
@@ -430,6 +420,7 @@ def run_automated_production_for_idea(
             seo_hashtags=pkg.hashtags,
             seo_chapters=pkg.chapters,
             title_suggestions=pkg.title_suggestions,
+            **seo_extras(pkg),
         )
     confirm_metadata_preview(config.db_path, idea_id)
 

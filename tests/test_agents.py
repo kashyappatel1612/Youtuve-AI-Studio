@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import json
 import tempfile
 import unittest
@@ -83,7 +85,8 @@ class TestResearchAndScriptAgents(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmpdir.name) / "agents_test.db"
         db.init_db(self.db_path)
-        self.config = load_config()
+        # Point the config at the temporary database, never the real one.
+        self.config = dataclasses.replace(load_config(), db_path=self.db_path)
         self.provider = _StubResearchProvider()
 
     def tearDown(self) -> None:

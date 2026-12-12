@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from abc import ABC, abstractmethod
@@ -54,14 +55,14 @@ CURATED_VOICES: tuple[VoiceProfile, ...] = (
         display_name="Swara (Hindi India - Female)",
         language="hi-IN",
         gender="Female",
-        notes="Expressive Hindi voice for Hinglish / Hindi narration",
+        notes="Expressive Hindi voice; best with scripts written in Devanagari (Hindi script)",
     ),
     VoiceProfile(
         voice_id="hi-IN-MadhurNeural",
         display_name="Madhur (Hindi India - Male)",
         language="hi-IN",
         gender="Male",
-        notes="Warm Hindi narrator voice for storytelling & facts",
+        notes="Warm Hindi narrator; best with scripts written in Devanagari (Hindi script)",
     ),
     VoiceProfile(
         voice_id="en-US-AriaNeural",
@@ -95,6 +96,32 @@ class TTSResult:
     spoken_text: str
 
 
+def voice_script_mismatch_warning(voice_name: str, text: str) -> str:
+    """Warn when the voice can't read the script's writing system naturally.
+
+    Hindi neural voices pronounce Devanagari well but treat Roman letters as English, so a Roman
+    Hinglish script usually sounds better with an en-IN voice. English voices can't read Devanagari.
+    """
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return ""
+    latin = sum(1 for ch in letters if ch.isascii())
+    devanagari = sum(1 for ch in letters if "\u0900" <= ch <= "\u097f")
+    if voice_name.lower().startswith("en-") and devanagari / len(letters) >= 0.3:
+        return (
+            f"{voice_name} is an English voice but this script is written in Hindi (Devanagari) letters; "
+            "it can't read them properly. Use a Hindi voice such as hi-IN-SwaraNeural or hi-IN-MadhurNeural."
+        )
+    if not voice_name.lower().startswith("hi-"):
+        return ""
+    if latin / len(letters) < 0.6:
+        return ""
+    return (
+        f"{voice_name} is a Hindi voice but this script is written in Roman letters; it often sounds "
+        "unnatural. For Roman Hinglish use an en-IN voice such as en-IN-NeerjaNeural or en-IN-PrabhatNeural."
+    )
+
+
 def apply_pronunciation_map(text: str, pronunciation_map: dict[str, str] | None) -> str:
     """Replace technical terms or acronyms with phonetic pronunciations."""
     if not pronunciation_map:
@@ -104,6 +131,9 @@ def apply_pronunciation_map(text: str, pronunciation_map: dict[str, str] | None)
         pattern = re.compile(rf"\b{re.escape(term)}\b")
         updated = pattern.sub(replacement, updated)
     return updated
+
+
+_NARRATION_LABEL_RE = re.compile(r"^\**\s*narration\s*(\([^)]*\))?\s*:\s*\**", re.IGNORECASE)
 
 
 def extract_spoken_narration(script_text: str, scenes: list[dict[str, Any]] | None = None) -> str:
@@ -129,10 +159,10 @@ def extract_spoken_narration(script_text: str, scenes: list[dict[str, Any]] | No
         lower = line.lower()
         if any(lower.startswith(prefix) for prefix in skip_prefixes):
             continue
-        if lower.startswith("**narration (hinglish):**"):
-            line = line.split(":", 1)[1].strip().lstrip("*").strip()
-        elif lower.startswith("narration (hinglish):"):
-            line = line.split(":", 1)[1].strip()
+        # "**Narration (Hinglish):**", "Narration (Hindi):", "Narration:" ...
+        label = _NARRATION_LABEL_RE.match(line)
+        if label:
+            line = line[label.end():].strip().lstrip("*").strip()
         if line:
             spoken_lines.append(line)
 
@@ -170,6 +200,80 @@ def build_fallback_srt(text: str, words_per_second: float = 2.4) -> tuple[str, f
         elapsed += duration
 
     return "\n".join(cues).strip() + "\n", round(elapsed, 2)
+
+
+_NORM_RE = re.compile(r"[\W_]+", re.UNICODE)
+_SENTENCE_END = (".", "?", "!", "\u0964", "\u0965")  # includes Hindi danda
+
+
+def _norm_word(token: str) -> str:
+    return _NORM_RE.sub("", token.lower())
+
+
+def align_words_to_text(words: list[dict[str, Any]], spoken_text: str) -> list[dict[str, Any]]:
+    """Give each timed TTS word the matching token from the script, so captions keep punctuation.
+
+    TTS word events carry bare words ("ho") while the script has "ho?"; if a word can't be matched
+    within a few tokens the TTS text is kept as-is.
+    """
+    tokens = spoken_text.split()
+    out: list[dict[str, Any]] = []
+    ti = 0
+    for word in words:
+        target = _norm_word(str(word["w"]))
+        match_at = -1
+        for j in range(ti, min(ti + 4, len(tokens))):
+            tok_norm = _norm_word(tokens[j])
+            if tok_norm and target and (tok_norm == target or tok_norm.startswith(target)):
+                match_at = j
+                break
+        if match_at >= 0:
+            out.append({**word, "w": tokens[match_at]})
+            ti = match_at + 1
+        else:
+            out.append(dict(word))
+    return out
+
+
+def build_srt_from_words(words: list[dict[str, Any]], max_words: int = 7, max_sec: float = 3.2) -> str:
+    """Readable SRT cues from word timings: break at sentence ends, pauses, 7 words or 3.2 seconds."""
+    cues: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for idx, word in enumerate(words):
+        current.append(word)
+        nxt = words[idx + 1] if idx + 1 < len(words) else None
+        gap = (float(nxt["s"]) - float(word["e"])) if nxt else 0.0
+        if (
+            nxt is None
+            or len(current) >= max_words
+            or str(word["w"]).endswith(_SENTENCE_END)
+            or gap >= 0.4
+            or float(word["e"]) - float(current[0]["s"]) >= max_sec
+        ):
+            cues.append(current)
+            current = []
+    blocks = []
+    for num, cue in enumerate(cues, start=1):
+        start = _format_srt_timestamp(timedelta(seconds=float(cue[0]["s"])))
+        end = _format_srt_timestamp(timedelta(seconds=float(cue[-1]["e"])))
+        blocks.append(f"{num}\n{start} --> {end}\n{' '.join(str(w['w']) for w in cue)}\n")
+    return "\n".join(blocks).strip() + "\n" if blocks else ""
+
+
+def measure_audio_duration(path: Path) -> float:
+    """Real length of an audio file in seconds (0.0 if it can't be read)."""
+    try:
+        import av
+
+        with av.open(str(path)) as container:
+            if container.duration:
+                return round(container.duration / 1_000_000, 2)
+            stream = container.streams.audio[0]
+            if stream.duration and stream.time_base:
+                return round(float(stream.duration * stream.time_base), 2)
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return 0.0
 
 
 class TTSProvider(ABC):
@@ -220,16 +324,19 @@ class EdgeTTSProvider(TTSProvider):
         speech_rate: str,
         pitch: str,
         output_mp3_path: Path,
-    ) -> tuple[str, float]:
+    ) -> tuple[str, float, list[dict[str, Any]]]:
+        # Word-level timings drive the animated captions; readable SRT cues are rebuilt from them.
         communicate = edge_tts.Communicate(
             text=spoken_text,
             voice=voice_name,
             rate=speech_rate,
             pitch=pitch,
+            boundary="WordBoundary",
         )
         submaker = edge_tts.SubMaker()
         boundary_type_seen: str | None = None
         wrote_audio = False
+        words: list[dict[str, Any]] = []
 
         output_mp3_path.parent.mkdir(parents=True, exist_ok=True)
         with output_mp3_path.open("wb") as audio_file:
@@ -245,16 +352,31 @@ class EdgeTTSProvider(TTSProvider):
                         boundary_type_seen = str(chunk_type)
                     if chunk_type == boundary_type_seen:
                         submaker.feed(chunk)
+                    if chunk_type == "WordBoundary" and chunk.get("text"):
+                        start = float(chunk.get("offset") or 0) / 10_000_000  # 100 ns ticks
+                        end = start + float(chunk.get("duration") or 0) / 10_000_000
+                        words.append({"w": str(chunk["text"]), "s": round(start, 3), "e": round(end, 3)})
 
         if not wrote_audio or output_mp3_path.stat().st_size == 0:
             raise TTSProviderError("Edge TTS returned empty audio data.")
 
+        real_duration = measure_audio_duration(output_mp3_path)
+        if words:
+            words = align_words_to_text(words, spoken_text)
+            srt_text = build_srt_from_words(words)
+            return srt_text, real_duration or round(float(words[-1]["e"]), 2), words
+
         srt_text = submaker.get_srt() if submaker.cues else ""
         if srt_text.strip() and submaker.cues:
-            duration_seconds = round(submaker.cues[-1].end.total_seconds(), 2)
-            return srt_text, duration_seconds
+            duration_seconds = real_duration or round(submaker.cues[-1].end.total_seconds(), 2)
+            return srt_text, duration_seconds, []
 
-        return build_fallback_srt(spoken_text)
+        # No timing events at all: spread the text evenly over the REAL audio length so subtitles
+        # end with the voice instead of drifting.
+        word_count = max(1, len(spoken_text.split()))
+        wps = word_count / real_duration if real_duration else 2.4
+        srt_text, est = build_fallback_srt(spoken_text, words_per_second=wps)
+        return srt_text, real_duration or est, []
 
     def synthesize(
         self,
@@ -302,9 +424,9 @@ class EdgeTTSProvider(TTSProvider):
                 import concurrent.futures
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    srt_text, duration_seconds = pool.submit(asyncio.run, coro).result()
+                    srt_text, duration_seconds, words = pool.submit(asyncio.run, coro).result()
             else:
-                srt_text, duration_seconds = asyncio.run(coro)
+                srt_text, duration_seconds, words = asyncio.run(coro)
         except TTSProviderError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -313,6 +435,11 @@ class EdgeTTSProvider(TTSProvider):
 
         output_srt_path.parent.mkdir(parents=True, exist_ok=True)
         output_srt_path.write_text(srt_text, encoding="utf-8")
+        words_file = output_srt_path.with_suffix(".words.json")
+        if words:
+            words_file.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+        else:
+            words_file.unlink(missing_ok=True)  # never leave timings from an older voiceover behind
 
         return TTSResult(
             provider_name=self.provider_name,

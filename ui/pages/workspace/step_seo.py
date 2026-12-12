@@ -15,8 +15,13 @@ from services.seo_service import (
     confirm_metadata_preview,
     generate_ai_seo_package,
     generate_local_seo_package,
+    main_keyword_for_titles,
+    rank_titles,
     save_seo_package,
+    score_title,
+    seo_extras,
 )
+from services.content_checks_service import check_hashtag_relevance
 from services.shorts_optimizer_service import optimize_shorts_project
 from ui.pages.workspace._common import (
     advance_to_step,
@@ -50,6 +55,10 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 value=str(drafts.get("seo_title") or idea.get("seo_title") or idea.get("title") or ""),
                 key=f"ws_seo_title_{idea_id}",
             )
+            title_options = list(idea.get("seo_title_options") or [])
+            title_kw = main_keyword_for_titles([seo_title, *title_options], fallback=str(idea.get("category") or ""))
+            t_score = score_title(seo_title, title_kw, is_short=is_short_video(idea))
+            st.caption(f"Title score: **{t_score.score}/100** - " + "; ".join(t_score.reasons[:3]))
             seo_desc = st.text_area(
                 "Description",
                 value=str(drafts.get("seo_description") if drafts.get("seo_description") is not None else (idea.get("seo_description") or "")),
@@ -61,13 +70,32 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 value=str(drafts.get("seo_tags") or idea.get("seo_tags") or ""),
                 key=f"ws_seo_tags_{idea_id}",
             )
+            seo_hashtags = st.text_input(
+                "Hashtags (3-5, most important first; added to the description on upload)",
+                value=str(drafts.get("seo_hashtags") or idea.get("seo_hashtags") or ""),
+                key=f"ws_seo_hash_{idea_id}",
+            )
+            relevance = check_hashtag_relevance(
+                seo_hashtags,
+                " ".join([seo_title, str(idea.get("title") or ""), str(idea.get("category") or ""), seo_tags,
+                          str(idea.get("script_draft") or "")[:6000]]),
+            )
+            if relevance.status != "PASS":
+                st.caption(f":orange[{relevance.details}]")
+            seo_keywords = st.text_input(
+                "Keywords (main search phrase first)",
+                value=str(drafts.get("seo_keywords") or idea.get("seo_keywords") or ""),
+                key=f"ws_seo_kw_{idea_id}",
+            )
+            seo_pinned = st.text_area(
+                "Pinned comment (post and pin it right after publishing)",
+                value=str(drafts.get("seo_pinned_comment") or idea.get("seo_pinned_comment") or ""),
+                height=70,
+                key=f"ws_seo_pin_{idea_id}",
+                help="A question that invites replies. Early comments and replies help a new video get shown.",
+            )
 
             with st.expander("Advanced options", expanded=False):
-                seo_hashtags = st.text_input(
-                    "Hashtags",
-                    value=str(drafts.get("seo_hashtags") or idea.get("seo_hashtags") or ""),
-                    key=f"ws_seo_hash_{idea_id}",
-                )
                 seo_chapters = st.text_area(
                     "Chapters",
                     value=str(drafts.get("seo_chapters") or idea.get("seo_chapters") or ""),
@@ -91,6 +119,8 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                     "seo_tags": seo_tags,
                     "seo_hashtags": seo_hashtags,
                     "seo_chapters": seo_chapters,
+                    "seo_keywords": seo_keywords,
+                    "seo_pinned_comment": seo_pinned,
                 },
             ):
                 st.caption(":green[Draft saved]")
@@ -107,23 +137,26 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                         save_seo_package(
                             config.db_path,
                             idea_id=idea_id,
-                            seo_title=pkg.seo_title,
-                            seo_description=pkg.seo_description,
-                            seo_tags=pkg.seo_tags,
-                            seo_hashtags=pkg.seo_hashtags,
-                            seo_chapters=pkg.seo_chapters,
+                            seo_title=pkg.selected_title,
+                            seo_description=pkg.description,
+                            seo_tags=pkg.tags,
+                            seo_hashtags=pkg.hashtags,
+                            seo_chapters=pkg.chapters,
                             title_suggestions=pkg.title_suggestions,
+                            **seo_extras(pkg),
                         )
                         db.save_step_draft(
                             config.db_path,
                             idea_id,
                             "SEO",
                             {
-                                "seo_title": pkg.seo_title,
-                                "seo_description": pkg.seo_description,
-                                "seo_tags": pkg.seo_tags,
-                                "seo_hashtags": pkg.seo_hashtags,
-                                "seo_chapters": pkg.seo_chapters,
+                                "seo_title": pkg.selected_title,
+                                "seo_description": pkg.description,
+                                "seo_tags": pkg.tags,
+                                "seo_hashtags": pkg.hashtags,
+                                "seo_chapters": pkg.chapters,
+                                "seo_keywords": pkg.keywords,
+                                "seo_pinned_comment": pkg.pinned_comment,
                             },
                         )
                         invalidate_if_edited_after_approval(
@@ -155,6 +188,8 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                     seo_tags=seo_tags,
                     seo_hashtags=seo_hashtags,
                     seo_chapters=seo_chapters,
+                    seo_keywords=seo_keywords,
+                    seo_pinned_comment=seo_pinned,
                 )
                 invalidate_if_edited_after_approval(config.db_path, idea, "SEO", "SEO metadata updated")
                 if save_btn:
@@ -170,17 +205,22 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                             st.error(msg_m)
                             return
                     db.clear_redo_step(config.db_path, idea_id, "SEO")
-                    advance_to_step("Approval", flash=("success", "SEO confirmed — opening Final Approval."))
+                    advance_to_step("Approval", flash=("success", "SEO confirmed — opening Final Video Approval."))
 
         with col_r:
             with st.container(border=True):
                 meta_ok = bool(idea.get("metadata_preview_approved"))
                 st.markdown(":green[**Metadata preview: Confirmed**]" if meta_ok else "**Metadata preview: Pending**")
-                suggestions = list(idea.get("seo_title_options") or [])
+                thumb_txt = str(idea.get("seo_thumbnail_text") or "").strip()
+                if thumb_txt:
+                    st.caption(f"Thumbnail text idea: **{thumb_txt}** (used by default in the Thumbnail step)")
+                ranked = rank_titles(title_options, keyword=title_kw, is_short=is_short_video(idea))
+                suggestions = [ts.title for ts in ranked]
                 if suggestions:
-                    st.caption("Alternative title ideas:")
-                    for idx, alt in enumerate(suggestions[:3]):
-                        if st.button(f"Use: {alt[:55]}", key=f"ws_seo_alt_{idea_id}_{idx}", use_container_width=True):
+                    st.caption("Alternative title ideas (best score first):")
+                    for idx, ts in enumerate(ranked[:3]):
+                        alt = ts.title
+                        if st.button(f"Use ({ts.score}): {alt[:55]}", key=f"ws_seo_alt_{idea_id}_{idx}", use_container_width=True):
                             db.update_video_idea_fields(config.db_path, idea_id, seo_title=alt)
                             db.save_step_draft(config.db_path, idea_id, "SEO", {**drafts, "seo_title": alt})
                             st.rerun()

@@ -20,6 +20,8 @@ VALID_TTS_PROVIDERS = frozenset({"edge_tts", "elevenlabs"})
 VALID_AUTOMATION_MODES = frozenset({"manual", "hybrid", "paused"})
 VALID_RENDER_BACKENDS = frozenset({"auto", "ffmpeg", "imageio", "wsl", "pyav", "opencv"})
 VALID_VISUAL_MODES = frozenset({"ai_image", "stock", "hybrid", "manual"})
+VALID_SYNTHETIC_MEDIA_MODES = frozenset({"auto", "always", "never"})
+VALID_WEEKDAYS = frozenset({"mon", "tue", "wed", "thu", "fri", "sat", "sun"})
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
 RETIRED_IMAGE_MODEL_PREFIXES = ("imagen-3", "imagen-4")
 
@@ -32,14 +34,59 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
 
 
 def _parse_int(value: str | None, default: int, minimum: int = 5) -> int:
-    """Parse an integer environment setting safely with lower bound."""
+    """Parse an integer environment setting safely; values below `minimum` are raised to it."""
     if value is None or not value.strip():
         return default
     try:
-        parsed = int(value.strip())
-        return parsed if parsed >= minimum else default
+        return max(minimum, int(value.strip()))
     except ValueError:
         return default
+
+
+def _choice(
+    env_name: str,
+    default: str,
+    valid: frozenset[str],
+    warnings: list[str],
+    *,
+    lower: bool = True,
+) -> str:
+    """Read an enum-like setting; record a visible warning instead of silently replacing a typo."""
+    raw = (os.getenv(env_name, default) or "").strip()
+    value = raw.lower() if lower else raw.upper()
+    if not value:
+        return default
+    if value not in valid:
+        warnings.append(
+            f"{env_name}='{raw}' is not valid (expected one of {sorted(valid)}); using '{default}'."
+        )
+        return default
+    return value
+
+
+def find_duplicate_env_keys(env_file: Path = ENV_FILE) -> list[str]:
+    """Return keys defined more than once in `.env` (the last one silently wins, which is easy to misread)."""
+    if not env_file.exists():
+        return []
+    seen: set[str] = set()
+    dupes: list[str] = []
+    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if key in seen and key not in dupes:
+            dupes.append(key)
+        seen.add(key)
+    return dupes
+
+
+def is_cloud_synced_path(path: Path) -> bool:
+    """True when `path` sits inside a OneDrive / Dropbox / Google Drive synced folder."""
+    parts = [p.lower() for p in Path(path).resolve().parts]
+    return any(p.startswith("onedrive") or p in {"dropbox", "google drive", "my drive", "icloud drive"} for p in parts)
 
 
 @dataclass(frozen=True)
@@ -94,35 +141,39 @@ class AppConfig:
     gemini_image_model: str = DEFAULT_GEMINI_IMAGE_MODEL
     intro_clip_path: str = ""
     outro_clip_path: str = ""
+    declare_synthetic_media: str = "auto"
+    log_retention_days: int = 90
+    load_warnings: tuple[str, ...] = ()
 
 
 def validate_config(config: AppConfig) -> list[str]:
     """Validate centralized configuration and return any non-fatal warnings."""
-    warnings: list[str] = []
-    if config.log_level not in VALID_LOG_LEVELS:
+    warnings: list[str] = list(config.load_warnings)
+    dupes = find_duplicate_env_keys(config.base_dir / ".env")
+    if dupes:
         warnings.append(
-            f"Unsupported LOG_LEVEL '{config.log_level}'; defaulting behavior to INFO."
+            ".env defines these keys more than once (the last value wins): " + ", ".join(dupes)
         )
-    if config.ai_provider not in VALID_AI_PROVIDERS:
+    if is_cloud_synced_path(config.db_path):
         warnings.append(
-            f"Unsupported AI_PROVIDER '{config.ai_provider}'; expected one of {sorted(VALID_AI_PROVIDERS)}."
+            f"The SQLite database ({config.db_path}) is inside a cloud-synced folder such as OneDrive. "
+            "Syncing a live SQLite/WAL database can corrupt it: set SQLITE_DB_PATH (and ideally CONTENT_DIR) "
+            "to a local folder outside OneDrive, e.g. C:\\StudioData\\youtube_studio.db."
         )
-    if config.automation_mode not in VALID_AUTOMATION_MODES:
-        warnings.append(
-            f"Unsupported AUTOMATION_MODE '{config.automation_mode}'; expected one of {sorted(VALID_AUTOMATION_MODES)}."
-        )
-    if config.tts_provider not in VALID_TTS_PROVIDERS:
-        warnings.append(
-            f"Unsupported TTS_PROVIDER '{config.tts_provider}'; expected one of {sorted(VALID_TTS_PROVIDERS)}."
-        )
-    if config.render_backend not in VALID_RENDER_BACKENDS:
-        warnings.append(
-            f"Unsupported RENDER_BACKEND '{config.render_backend}'; expected one of {sorted(VALID_RENDER_BACKENDS)}."
-        )
-    if config.visual_mode not in VALID_VISUAL_MODES:
-        warnings.append(
-            f"Unsupported VISUAL_MODE '{config.visual_mode}'; expected one of {sorted(VALID_VISUAL_MODES)}."
-        )
+    if config.automation_enabled and config.automation_mode == "paused":
+        warnings.append("AUTOMATION_ENABLED=true but AUTOMATION_MODE=paused: background jobs will skip all work.")
+    # Catch invalid values on configs built directly (load_config already reports .env typos above).
+    for env_name, value, valid in (
+        ("LOG_LEVEL", config.log_level, VALID_LOG_LEVELS),
+        ("AI_PROVIDER", config.ai_provider, VALID_AI_PROVIDERS),
+        ("AUTOMATION_MODE", config.automation_mode, VALID_AUTOMATION_MODES),
+        ("TTS_PROVIDER", config.tts_provider, VALID_TTS_PROVIDERS),
+        ("RENDER_BACKEND", config.render_backend, VALID_RENDER_BACKENDS),
+        ("VISUAL_MODE", config.visual_mode, VALID_VISUAL_MODES),
+        ("DECLARE_SYNTHETIC_MEDIA", config.declare_synthetic_media, VALID_SYNTHETIC_MEDIA_MODES),
+    ):
+        if value not in valid:
+            warnings.append(f"Unsupported {env_name} '{value}'; expected one of {sorted(valid)}.")
     if not config.db_path.name.endswith(".db"):
         warnings.append(f"SQLITE_DB_PATH '{config.db_path}' does not end with '.db'.")
     if config.ffmpeg_enabled and config.ffmpeg_path and not Path(config.ffmpeg_path).exists():
@@ -153,20 +204,15 @@ def load_config(env_file: Path | None = None) -> AppConfig:
     if not db_path.is_absolute():
         db_path = BASE_DIR / db_path
 
-    raw_log_level = (os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO")
-    log_level = raw_log_level if raw_log_level in VALID_LOG_LEVELS else "INFO"
-
-    raw_provider = os.getenv("AI_PROVIDER", "ollama").strip().lower() or "ollama"
-    ai_provider = raw_provider if raw_provider in VALID_AI_PROVIDERS else "ollama"
-
-    raw_tts = os.getenv("TTS_PROVIDER", "edge_tts").strip().lower() or "edge_tts"
-    tts_provider = raw_tts if raw_tts in VALID_TTS_PROVIDERS else "edge_tts"
+    load_warnings: list[str] = []
+    log_level = _choice("LOG_LEVEL", "INFO", VALID_LOG_LEVELS, load_warnings, lower=False)
+    ai_provider = _choice("AI_PROVIDER", "ollama", VALID_AI_PROVIDERS, load_warnings)
+    tts_provider = _choice("TTS_PROVIDER", "edge_tts", VALID_TTS_PROVIDERS, load_warnings)
 
     # Foundation/policy rule: FFmpeg remains disabled unless explicitly approved and enabled.
     ffmpeg_enabled = _parse_bool(os.getenv("FFMPEG_ENABLED"), default=False)
     ffmpeg_path = os.getenv("FFMPEG_PATH", "").strip()
-    raw_render_backend = os.getenv("RENDER_BACKEND", "auto").strip().lower() or "auto"
-    render_backend = raw_render_backend if raw_render_backend in VALID_RENDER_BACKENDS else "auto"
+    render_backend = _choice("RENDER_BACKEND", "auto", VALID_RENDER_BACKENDS, load_warnings)
 
     database_url = f"sqlite:///{db_path.as_posix()}"
 
@@ -175,10 +221,18 @@ def load_config(env_file: Path | None = None) -> AppConfig:
     if raw_automation_mode in VALID_AUTOMATION_MODES:
         automation_mode = raw_automation_mode
     else:
+        if raw_automation_mode:
+            load_warnings.append(
+                f"AUTOMATION_MODE='{raw_automation_mode}' is not valid "
+                f"(expected one of {sorted(VALID_AUTOMATION_MODES)})."
+            )
         automation_mode = "hybrid" if automation_enabled else "manual"
 
-    raw_visual_mode = os.getenv("VISUAL_MODE", "hybrid").strip().lower() or "hybrid"
-    visual_mode = raw_visual_mode if raw_visual_mode in VALID_VISUAL_MODES else "hybrid"
+    visual_mode = _choice("VISUAL_MODE", "hybrid", VALID_VISUAL_MODES, load_warnings)
+    declare_synthetic_media = _choice(
+        "DECLARE_SYNTHETIC_MEDIA", "auto", VALID_SYNTHETIC_MEDIA_MODES, load_warnings
+    )
+    weekly_plan_day = _choice("WEEKLY_PLAN_DAY", "mon", VALID_WEEKDAYS, load_warnings)
     visual_style = (
         os.getenv(
             "VISUAL_STYLE",
@@ -235,7 +289,7 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         hybrid_require_script_approval=_parse_bool(
             os.getenv("HYBRID_REQUIRE_SCRIPT_APPROVAL"), default=False
         ),
-        weekly_plan_day=os.getenv("WEEKLY_PLAN_DAY", "mon").strip().lower() or "mon",
+        weekly_plan_day=weekly_plan_day,
         production_poll_minutes=_parse_int(os.getenv("PRODUCTION_POLL_MINUTES"), default=15, minimum=1),
         worker_poll_seconds=_parse_int(os.getenv("WORKER_POLL_SECONDS"), default=10, minimum=2),
         default_timezone=os.getenv("STUDIO_TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata",
@@ -246,6 +300,9 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         gemini_image_model=gemini_image_model,
         intro_clip_path=intro_clip_path,
         outro_clip_path=outro_clip_path,
+        declare_synthetic_media=declare_synthetic_media,
+        log_retention_days=_parse_int(os.getenv("LOG_RETENTION_DAYS"), default=90, minimum=7),
+        load_warnings=tuple(load_warnings),
     )
 
 

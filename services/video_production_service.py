@@ -5,6 +5,11 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime
 import re
 import shlex
 import shutil
@@ -19,10 +24,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 from config.settings import AppConfig, load_config, ensure_runtime_dirs
 from core import database as db
-from core.exceptions import MediaValidationError, StudioError, WorkflowPolicyError
+from core.exceptions import MediaValidationError, StudioError
 from core.logger import get_logger, setup_logging
 from core.validators import ASPECT_RATIOS, TRANSITION_STYLES
 from services.asset_service import verify_assets_for_production
+from services.caption_service import draw_captions, prepare_caption_track
 from services.capability_service import (
     get_ffmpeg_status,
     is_moviepy_installed,
@@ -33,11 +39,12 @@ from services.renderer_backends import (
     BLOCKED_UI_CLI_MESSAGE,
     BackendProbeResult,
     RendererProbeSummary,
-    is_application_control_error,
     probe_all_renderer_backends,
     probe_renderer_backends,
     windows_to_wsl_path,
 )
+
+_COLAB_TEMPLATE_PATH = Path(__file__).resolve().parent / "render_templates" / "render_colab.py"
 
 logger = get_logger("video_production")
 
@@ -106,7 +113,7 @@ def parse_srt_cues(srt_path: Path) -> list[dict[str, Any]]:
 def build_timeline_plan(
     idea: dict[str, Any],
     aspect_ratio: str = "16:9",
-    resolution: str = "1280x720",
+    resolution: str = "",
     transition_style: str = "fade",
     music_path: str = "",
     music_volume: float = 0.15,
@@ -114,7 +121,7 @@ def build_timeline_plan(
     """Synchronize script scenes and voiceover duration with authorized visual assets."""
     chosen_aspect = aspect_ratio if aspect_ratio in ASPECT_RATIOS else "16:9"
     valid_res_list = RESOLUTION_PRESETS[chosen_aspect]
-    chosen_res = resolution if resolution in valid_res_list else valid_res_list[-1]
+    chosen_res = resolution if resolution in valid_res_list else valid_res_list[0]
     chosen_transition = transition_style if transition_style in TRANSITION_STYLES else "fade"
 
     assets = idea.get("media_assets") or []
@@ -197,7 +204,6 @@ def validate_production_inputs(
 
     width, height = parse_resolution(timeline_plan["resolution"])
     expected_aspect = timeline_plan["aspect_ratio"]
-    ratio = round(width / height, 2) if height else 0.0
     if expected_aspect == "9:16" and width < height:
         checks.append({"Check": "Target Resolution", "Status": "PASS", "Details": f"{width}x{height} (9:16 Vertical)"})
     elif expected_aspect == "16:9" and width > height:
@@ -452,7 +458,11 @@ def validate_rendered_video(
 
     stream_verified = False
     ffmpeg_bin = resolve_ffmpeg_binary(config)
-    ffprobe_bin = str(Path(ffmpeg_bin).with_name("ffprobe.exe")) if ffmpeg_bin else ""
+    ffprobe_bin = ""
+    if ffmpeg_bin:
+        # Sibling of the ffmpeg binary with the same extension: ffprobe.exe on Windows, ffprobe on Linux/WSL.
+        ffmpeg_p = Path(ffmpeg_bin)
+        ffprobe_bin = str(ffmpeg_p.with_name("ffprobe" + ffmpeg_p.suffix))
     if config.ffmpeg_enabled and ffprobe_bin and Path(ffprobe_bin).exists():
         try:
             proc = subprocess.run(
@@ -601,20 +611,6 @@ def save_production_plan(
         return False, str(exc), {}, ValidationReport(passed=False, errors=[str(exc)])
 
 
-def _fit_frame_image(image_path: str | Path, width: int, height: int) -> Image.Image:
-    """Load an image and letterbox-fit it onto a black RGB canvas of exact WxH."""
-    canvas = Image.new("RGB", (width, height), (12, 16, 24))
-    src_path = Path(image_path)
-    if src_path.exists():
-        with Image.open(src_path) as img:
-            rgb = img.convert("RGB")
-            rgb.thumbnail((width, height), Image.Resampling.LANCZOS)
-            offset_x = (width - rgb.width) // 2
-            offset_y = (height - rgb.height) // 2
-            canvas.paste(rgb, (offset_x, offset_y))
-    return canvas
-
-
 def _load_ken_burns_canvas(image_path: str | Path, width: int, height: int) -> Image.Image:
     """Load an image scaled to 1.16x cover size so slow zoom/pan stays crisp without black bars."""
     over_w = max(width + 16, int(round(width * 1.16)))
@@ -665,8 +661,9 @@ def _render_ken_burns_frame(
         left = int(round(slack_x * 0.5))
         top = int(round(slack_y * p))
 
-    cropped = oversized.crop((left, top, left + crop_w, top + crop_h))
-    return cropped.resize((width, height), Image.Resampling.BILINEAR)
+    return oversized.resize(
+        (width, height), Image.Resampling.BILINEAR, box=(left, top, left + crop_w, top + crop_h)
+    )
 
 
 def _load_subtitle_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
@@ -826,6 +823,36 @@ def _render_with_ffmpeg_cli(
     return True, f"Rendered via {probe.display_name}: {target_path}"
 
 
+RENDER_PROGRESS_FILE = ".render.progress.json"
+
+
+def _write_render_progress(target_path: Path, done: int, total: int, state: dict[str, float]) -> None:
+    """Note how far a render is (at most every ~1.5 s) so the studio can show a real progress bar."""
+    now = time.time()
+    if done < total and now - state.get("last", 0.0) < 1.5:
+        return
+    state["last"] = now
+    try:
+        (target_path.parent / RENDER_PROGRESS_FILE).write_text(
+            json.dumps({"done": done, "total": total, "updated": now, "started": state.get("started", now)}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # progress is a nicety; never fail a render over it
+
+
+def read_render_progress(config: AppConfig, idea_id: int) -> dict[str, Any] | None:
+    """Frames done / total of the render running for a video, or None when nothing is rendering."""
+    path = config.drafts_dir / f"idea_{int(idea_id)}" / RENDER_PROGRESS_FILE
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if time.time() - float(info.get("updated") or 0) > 60:
+        return None  # left over from a render that stopped
+    return info
+
+
 def _render_with_pyav(
     timeline_plan: dict[str, Any],
     target_path: Path,
@@ -853,22 +880,38 @@ def _render_with_pyav(
     has_audio = bool(audio_path_str and Path(audio_path_str).exists())
     srt_path_str = str(timeline_plan.get("subtitle_path") or "").strip()
     srt_cues = parse_srt_cues(Path(srt_path_str)) if srt_path_str else []
+    caption_pages, caption_note = prepare_caption_track(srt_path_str, srt_cues, vertical=height > width)
+    cap_hint = 0
 
     try:
         container = av.open(str(target_path), mode="w")
         try:
             try:
                 vstream = container.add_stream("libx264", rate=fps)
+                # "veryfast" is ~2x quicker than the default with little visible loss at this quality.
+                vstream.options = {"preset": "veryfast", "crf": "20"}
             except Exception:
                 vstream = container.add_stream("mpeg4", rate=fps)
             vstream.width = width
             vstream.height = height
             vstream.pix_fmt = "yuv420p"
+            try:
+                vstream.thread_type = "AUTO"  # use every CPU core, not just slice threads
+            except Exception:  # noqa: BLE001
+                pass
+            np = importlib.import_module("numpy")
+
+            def _to_av_frame(img: Image.Image) -> Any:
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                return av.VideoFrame.from_ndarray(np.asarray(img), format="rgb24")
 
             astream = container.add_stream("aac", rate=44100) if has_audio else None
 
             remaining_preview = 15.0 if preview_only else None
             global_frame_idx = 0
+            total_frames = sum(max(1, int(round(float(sc.get("duration_sec") or 2.0) * fps))) for sc in scenes)
+            prog_state: dict[str, float] = {"started": time.time()}
             for scene_idx, scene in enumerate(scenes):
                 dur = float(scene.get("duration_sec") or 2.0)
                 if preview_only:
@@ -885,26 +928,24 @@ def _render_with_pyav(
                     clip_frames = _sample_video_clip_frames_pyav(av, asset_path, frame_count, width, height)
                     for f_idx, frame_pil in enumerate(clip_frames):
                         t_sec = global_frame_idx / fps
-                        cue_text = _active_srt_text(srt_cues, t_sec) if srt_cues else ""
-                        if cue_text:
-                            frame_pil = _overlay_subtitle_on_frame(frame_pil, cue_text)
-                        av_frame = av.VideoFrame.from_image(frame_pil)
-                        for packet in vstream.encode(av_frame):
+                        frame_pil, cap_hint = draw_captions(frame_pil, t_sec, caption_pages, cap_hint)
+                        for packet in vstream.encode(_to_av_frame(frame_pil)):
                             container.mux(packet)
                         global_frame_idx += 1
+                        if not preview_only:
+                            _write_render_progress(target_path, global_frame_idx, total_frames, prog_state)
                 else:
                     kb_canvas = _load_ken_burns_canvas(asset_path, width, height)
                     for f_idx in range(frame_count):
                         progress = f_idx / max(1, frame_count - 1)
                         frame_pil = _render_ken_burns_frame(kb_canvas, progress, width, height, variant=scene_idx)
                         t_sec = global_frame_idx / fps
-                        cue_text = _active_srt_text(srt_cues, t_sec) if srt_cues else ""
-                        if cue_text:
-                            frame_pil = _overlay_subtitle_on_frame(frame_pil, cue_text)
-                        av_frame = av.VideoFrame.from_image(frame_pil)
-                        for packet in vstream.encode(av_frame):
+                        frame_pil, cap_hint = draw_captions(frame_pil, t_sec, caption_pages, cap_hint)
+                        for packet in vstream.encode(_to_av_frame(frame_pil)):
                             container.mux(packet)
                         global_frame_idx += 1
+                        if not preview_only:
+                            _write_render_progress(target_path, global_frame_idx, total_frames, prog_state)
 
             for packet in vstream.encode():
                 container.mux(packet)
@@ -920,10 +961,12 @@ def _render_with_pyav(
                     container.mux(packet)
         finally:
             container.close()
+            (target_path.parent / RENDER_PROGRESS_FILE).unlink(missing_ok=True)
     except Exception as exc:
         return False, f"PyAV render failed: {exc}"
 
-    return True, f"Rendered via PyAV (`av` with Ken Burns + captions): {target_path}"
+    note = f" {caption_note}" if caption_note else ""
+    return True, f"Rendered via PyAV (`av` with Ken Burns + animated captions): {target_path}.{note}"
 
 
 def _render_with_opencv(
@@ -952,6 +995,8 @@ def _render_with_opencv(
     fps = 24.0
     srt_path_str = str(timeline_plan.get("subtitle_path") or "").strip()
     srt_cues = parse_srt_cues(Path(srt_path_str)) if srt_path_str else []
+    caption_pages, caption_note = prepare_caption_track(srt_path_str, srt_cues, vertical=height > width)
+    cap_hint = 0
 
     writer = cv2.VideoWriter(
         str(target_path),
@@ -981,9 +1026,7 @@ def _render_with_opencv(
                 clip_frames = _sample_video_clip_frames_cv2(cv2, asset_path, frame_count, width, height)
                 for pil_img in clip_frames:
                     t_sec = global_frame_idx / fps
-                    cue_text = _active_srt_text(srt_cues, t_sec) if srt_cues else ""
-                    if cue_text:
-                        pil_img = _overlay_subtitle_on_frame(pil_img, cue_text)
+                    pil_img, cap_hint = draw_captions(pil_img, t_sec, caption_pages, cap_hint)
                     rgb_arr = np.asarray(pil_img, dtype="uint8")
                     writer.write(rgb_arr[:, :, ::-1].copy())
                     global_frame_idx += 1
@@ -993,9 +1036,7 @@ def _render_with_opencv(
                     progress = f_idx / max(1, frame_count - 1)
                     pil_img = _render_ken_burns_frame(kb_canvas, progress, width, height, variant=scene_idx)
                     t_sec = global_frame_idx / fps
-                    cue_text = _active_srt_text(srt_cues, t_sec) if srt_cues else ""
-                    if cue_text:
-                        pil_img = _overlay_subtitle_on_frame(pil_img, cue_text)
+                    pil_img, cap_hint = draw_captions(pil_img, t_sec, caption_pages, cap_hint)
                     rgb_arr = np.asarray(pil_img, dtype="uint8")
                     writer.write(rgb_arr[:, :, ::-1].copy())
                     global_frame_idx += 1
@@ -1004,7 +1045,7 @@ def _render_with_opencv(
 
     return (
         True,
-        f"Rendered silent MP4 via OpenCV (cv2.VideoWriter with Ken Burns): {target_path}. "
+        f"Rendered silent MP4 via OpenCV (cv2.VideoWriter with Ken Burns): {target_path}. {caption_note} "
         "Note: Audio muxing requires another backend (ffmpeg, imageio-ffmpeg, wsl, or pyav).",
     )
 
@@ -1014,6 +1055,51 @@ def _execute_render_with_backend(
     timeline_plan: dict[str, Any],
     target_path: Path,
     preview_only: bool = False,
+) -> tuple[bool, str]:
+    # Background music is mixed in Python first (ducked under the narration), so every backend,
+    # including PyAV which has no mixer of its own, gets the same finished soundtrack.
+    music = str(timeline_plan.get("background_music_path") or "").strip()
+    voice = str(timeline_plan.get("audio_path") or "").strip()
+    mixed_path: Path | None = None
+    if music and voice and Path(music).exists() and Path(voice).exists():
+        from services.music_library_service import mix_voice_with_music
+
+        mixed_path = target_path.with_name(target_path.stem + "_mix.wav")
+        try:
+            mix_voice_with_music(Path(voice), Path(music), mixed_path, float(timeline_plan.get("music_volume") or 0.15))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Background music could not be mixed: {exc}"
+        timeline_plan = {**timeline_plan, "audio_path": str(mixed_path), "background_music_path": ""}
+    # Render into a temporary file and swap it in only when it's complete, so a failed or
+    # interrupted render never leaves a half-written MP4 under the real name.
+    tmp_path = target_path.with_name(target_path.stem + ".rendering" + target_path.suffix)
+    tmp_path.unlink(missing_ok=True)
+    try:
+        ok, msg = _dispatch_render(probe, timeline_plan, tmp_path, preview_only)
+        if not ok:
+            return ok, msg
+        if not tmp_path.exists():
+            return ok, msg  # nothing to swap in; the output check after rendering reports a missing file
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    return False, f"Could not replace {target_path.name}: the file is open in another program."
+                time.sleep(1.0)
+        return True, msg.replace(str(tmp_path), str(target_path))
+    finally:
+        tmp_path.unlink(missing_ok=True)
+        if mixed_path is not None:
+            mixed_path.unlink(missing_ok=True)
+
+
+def _dispatch_render(
+    probe: BackendProbeResult,
+    timeline_plan: dict[str, Any],
+    target_path: Path,
+    preview_only: bool,
 ) -> tuple[bool, str]:
     if probe.backend in {"ffmpeg", "imageio"}:
         return _render_with_ffmpeg_cli(probe, timeline_plan, target_path, preview_only=preview_only, wsl_mode=False)
@@ -1171,58 +1257,7 @@ def create_render_export_package(
     )
     (export_dir / "render.bat").write_text(render_bat, encoding="utf-8")
 
-    colab_snippet = '''"""Google Colab-compatible FFmpeg renderer for this export package."""
-import json
-import shutil
-import subprocess
-from pathlib import Path
-
-if shutil.which("ffmpeg") is None:
-    subprocess.run(["apt-get", "update", "-qq"], check=True)
-    subprocess.run(["apt-get", "install", "-y", "-qq", "ffmpeg"], check=True)
-
-pkg_dir = Path(".").resolve()
-manifest = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
-width, height = [int(x) for x in manifest["resolution"].split("x")]
-scenes = manifest["scenes"]
-output_file = pkg_dir / manifest["output_filename"]
-
-cmd = ["ffmpeg", "-y"]
-filters = []
-for idx, scene in enumerate(scenes):
-    dur = float(scene["duration_sec"])
-    cmd.extend(["-loop", "1", "-t", f"{dur:.2f}", "-i", str(pkg_dir / scene["image_file"])])
-    filters.append(
-        f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{idx}]"
-    )
-
-audio_idx = len(scenes)
-has_audio = bool(manifest.get("audio_file"))
-if has_audio:
-    cmd.extend(["-i", str(pkg_dir / manifest["audio_file"])])
-
-v_inputs = "".join(f"[v{i}]" for i in range(len(scenes)))
-filters.append(f"{v_inputs}concat=n={len(scenes)}:v=1:a=0[vcat]" if len(scenes) > 1 else "[v0]copy[vcat]")
-if manifest.get("subtitle_file"):
-    srt_escaped = str(pkg_dir / manifest["subtitle_file"]).replace(":", "\\\\:").replace("'", "\\\\'")
-    filters.append(f"[vcat]subtitles='{srt_escaped}'[vout]")
-else:
-    filters.append("[vcat]copy[vout]")
-
-cmd.extend(["-filter_complex", ";".join(filters), "-map", "[vout]"])
-if has_audio:
-    cmd.extend(["-map", f"{audio_idx}:a", "-c:a", "aac", "-shortest"])
-cmd.extend(["-c:v", "libx264", "-preset", "veryfast", str(output_file)])
-subprocess.run(cmd, check=True)
-print(f"Rendered video saved at: {output_file}")
-
-try:
-    from google.colab import files
-    files.download(str(output_file))
-except ImportError:
-    pass
-'''
+    colab_snippet = _COLAB_TEMPLATE_PATH.read_text(encoding="utf-8")
     (export_dir / "render_colab.py").write_text(colab_snippet, encoding="utf-8")
 
     logger.warning(
@@ -1241,7 +1276,109 @@ except ImportError:
     return True, BLOCKED_UI_CLI_MESSAGE, export_dir
 
 
-def render_video_artifact(
+RENDER_LOCK_STALE_SECONDS = 4 * 3600
+_RENDER_LOCK_GUARD = threading.Lock()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def render_lock_path(config: AppConfig, idea_id: int) -> Path:
+    return config.drafts_dir / f"idea_{int(idea_id)}" / ".render.lock"
+
+
+def read_render_lock(config: AppConfig, idea_id: int) -> dict[str, Any] | None:
+    """The live render lock for a video, or None (stale locks from crashed renders are ignored)."""
+    path = render_lock_path(config, idea_id)
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pid = int(info.get("pid") or 0)
+    started = float(info.get("started") or 0)
+    if time.time() - started > RENDER_LOCK_STALE_SECONDS or not _pid_alive(pid):
+        return None
+    if pid == os.getpid() and int(info.get("thread") or 0) not in {t.ident for t in threading.enumerate()}:
+        return None
+    return info
+
+
+@contextmanager
+def render_lock(config: AppConfig, idea_id: int) -> Any:
+    """Allow one render per video at a time, across the app and the background worker.
+
+    Yields True when this caller holds the lock (or already held it higher up the same thread),
+    False when another render of the same video is running.
+    """
+    path = render_lock_path(config, idea_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    me = {"pid": os.getpid(), "thread": threading.get_ident()}
+    with _RENDER_LOCK_GUARD:
+        live = read_render_lock(config, idea_id)
+        if live is not None:
+            if int(live.get("pid") or 0) == me["pid"] and int(live.get("thread") or 0) == me["thread"]:
+                acquired, owner = True, False  # re-entered by the same render
+            else:
+                acquired, owner = False, False
+        else:
+            path.unlink(missing_ok=True)
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({**me, "started": time.time()}, fh)
+                acquired, owner = True, True
+            except FileExistsError:
+                acquired, owner = False, False
+    try:
+        yield acquired
+    finally:
+        if owner:
+            path.unlink(missing_ok=True)
+
+
+def render_busy_message(config: AppConfig, idea_id: int) -> str:
+    info = read_render_lock(config, idea_id) or {}
+    started = float(info.get("started") or time.time())
+    mins = max(0, int((time.time() - started) // 60))
+    at = datetime.fromtimestamp(started).strftime("%H:%M")
+    return (
+        f"This video is already being rendered (started {at}, {mins} min ago). "
+        "Wait for that render to finish instead of starting a second one."
+    )
+
+
+def render_video_artifact(config: AppConfig, idea: dict[str, Any], *args: Any, **kwargs: Any) -> tuple[bool, str, Path | None]:
+    """Render a video for a project; refuses to start while another render of the same video runs."""
+    with render_lock(config, int(idea["id"])) as acquired:
+        if not acquired:
+            return False, render_busy_message(config, int(idea["id"])), None
+        return _render_video_artifact_unlocked(config, idea, *args, **kwargs)
+
+
+def _render_video_artifact_unlocked(
     config: AppConfig,
     idea: dict[str, Any],
     aspect_ratio: str,
@@ -1622,6 +1759,30 @@ def approve_production_preview(config: AppConfig, idea_id: int) -> tuple[bool, s
     return True, "Production preview marked as approved."
 
 
+def _fit_scenes_to_voiceover(idea: dict[str, Any], scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Stretch scene lengths so the pictures last exactly as long as the voiceover.
+
+    Without this the video track can end seconds before the narration (older scenes.json files
+    dropped the pauses between sentences).
+    """
+    audio_str = str(idea.get("voiceover_audio_path") or "").strip()
+    if not scenes or not audio_str or not Path(audio_str).exists():
+        return scenes
+    from services.tts_providers import measure_audio_duration
+
+    audio_len = measure_audio_duration(Path(audio_str))
+    scene_total = sum(float(s.get("duration_sec") or 4.0) for s in scenes)
+    if audio_len <= 0 or scene_total <= 0 or abs(audio_len - scene_total) <= 0.3:
+        return scenes
+    factor = audio_len / scene_total
+    if abs(factor - 1.0) > 0.15:
+        logger.warning(
+            "Scene timing differs a lot from the voiceover; stretching scenes to fit",
+            extra={"context": {"idea_id": idea.get("id"), "scenes_sec": round(scene_total, 2), "audio_sec": audio_len}},
+        )
+    return [{**s, "duration_sec": round(float(s.get("duration_sec") or 4.0) * factor, 3)} for s in scenes]
+
+
 def _prepend_append_intro_outro(
     config: AppConfig,
     scenes: list[dict[str, Any]],
@@ -1667,18 +1828,30 @@ def _prepend_append_intro_outro(
     return out
 
 
-def assemble_auto_visuals_video(
+def assemble_auto_visuals_video(config: AppConfig, idea_id: int, **kwargs: Any) -> tuple[bool, str, Path | None]:
+    """Assemble final.mp4 for a project; refuses to start while another render of the same video runs."""
+    with render_lock(config, idea_id) as acquired:
+        if not acquired:
+            return False, render_busy_message(config, idea_id), None
+        return _assemble_auto_visuals_video_unlocked(config, idea_id, **kwargs)
+
+
+def _assemble_auto_visuals_video_unlocked(
     config: AppConfig,
     idea_id: int,
     *,
     aspect_ratio: str | None = None,
     resolution: str | None = None,
     transition_style: str = "fade",
-    music_path: str = "",
+    music_path: str | None = None,
     music_volume: float = 0.15,
     flag_for_approval: bool = True,
 ) -> tuple[bool, str, Path | None]:
-    """Assemble Auto Visuals scenes.json + Ken Burns + MP3 + SRT + intro/outro into content/drafts/idea_<id>/final.mp4."""
+    """Assemble Auto Visuals scenes.json + Ken Burns + MP3 + SRT + intro/outro into content/drafts/idea_<id>/final.mp4.
+
+    music_path: a track path, "" for no music, or None to follow Settings ("auto" picks a licence-clean
+    track from the music library; "off" uses none).
+    """
     if not config.ffmpeg_enabled:
         ffmpeg_status = get_ffmpeg_status(config, probe_execution=False)
         return False, ffmpeg_status.details, None
@@ -1686,6 +1859,21 @@ def assemble_auto_visuals_video(
     idea = db.get_video_idea(config.db_path, idea_id)
     if not idea:
         return False, f"Project #{idea_id} not found.", None
+    if music_path is None:
+        music_path = ""
+        if db.get_preference(config.db_path, "background_music_mode", "auto") == "auto":
+            from services.music_library_service import pick_track_for_idea
+
+            picked = pick_track_for_idea(config.db_path, idea)
+            if picked:
+                music_path = picked["file_path"]
+                music_volume = float(db.get_preference(config.db_path, "background_music_volume", "0.15") or 0.15)
+    if music_path:
+        from services.music_library_service import music_license_check
+
+        music_issues = music_license_check(config.db_path, idea, music_path)
+        if music_issues:
+            return False, "Background music blocked: " + " ".join(music_issues), None
 
     draft_dir = config.drafts_dir / f"idea_{int(idea_id)}"
     scenes_json_file = draft_dir / "scenes.json"
@@ -1709,9 +1897,10 @@ def assemble_auto_visuals_video(
     if chosen_aspect not in ASPECT_RATIOS:
         chosen_aspect = "16:9"
     valid_res = RESOLUTION_PRESETS[chosen_aspect]
-    chosen_res = resolution if resolution in valid_res else valid_res[-1]
+    chosen_res = resolution if resolution in valid_res else valid_res[0]
     chosen_transition = transition_style if transition_style in TRANSITION_STYLES else "fade"
 
+    raw_scenes = _fit_scenes_to_voiceover(idea, raw_scenes)
     full_scenes = _prepend_append_intro_outro(config, raw_scenes)
     total_dur = round(sum(float(s.get("duration_sec") or 4.0) for s in full_scenes), 2)
     timeline = {
@@ -1866,6 +2055,56 @@ def assemble_auto_visuals_video(
         else ""
     )
     return True, f"Assembled final video via '{used_backend}'{silent_note}: {final_path}", final_path
+
+
+def attach_external_render(config: AppConfig, idea_id: int, source_path: Path) -> tuple[bool, str, Path | None]:
+    """Attach an MP4 rendered outside the app (e.g. from the export package) as the project's final video.
+
+    The file is copied into content/drafts/ and validated (size, streams, aspect ratio) before it is
+    recorded, so an unreadable or wrong-shaped file never counts as a finished video.
+    """
+    idea = db.get_video_idea(config.db_path, int(idea_id))
+    if not idea:
+        return False, "Project not found.", None
+    src = Path(source_path)
+    if src.suffix.lower() != ".mp4" or not src.exists() or src.stat().st_size == 0:
+        return False, "Choose a non-empty .mp4 file.", None
+    is_short = (idea.get("script_format") or idea.get("target_format") or "").startswith("Shorts")
+    aspect = "9:16" if is_short else str(idea.get("video_aspect_ratio") or "16:9")
+    dest_dir = config.drafts_dir / f"idea_{int(idea_id)}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "final_external.mp4"
+    if src.resolve() != dest.resolve():
+        shutil.copyfile(src, dest)
+    # strict_decode: when ffprobe is blocked, PyAV must actually decode the file, so a broken or
+    # non-video file can't be attached.
+    report = validate_rendered_video(config, dest, aspect, strict_decode=True)
+    if not report.passed:
+        dest.unlink(missing_ok=True)
+        return False, "This MP4 can't be used: " + "; ".join(report.errors), None
+    width, height = (1080, 1920) if aspect == "9:16" else (1920, 1080)
+    db.upsert_generated_video_notes(
+        db_path=config.db_path,
+        idea_id=int(idea_id),
+        production_notes="Rendered outside the app from the export package and attached manually",
+        aspect_ratio=aspect,
+        resolution=f"{width}x{height}",
+        output_path=str(dest),
+        preview_path=str(dest),
+        preview_approved=True,
+        engine="External render (attached)",
+        status="Ready (attached MP4)",
+        validation_report_json=json.dumps(report.to_dict(), ensure_ascii=False),
+    )
+    db.log_activity(
+        db_path=config.db_path,
+        idea_id=int(idea_id),
+        stage="Video Rendering",
+        action="External MP4 Attached",
+        details=f"{src.name} -> {dest}",
+    )
+    warn = (" Notes: " + "; ".join(report.warnings)) if report.warnings else ""
+    return True, f"Attached and checked {src.name}.{warn}", dest
 
 
 if __name__ == "__main__":

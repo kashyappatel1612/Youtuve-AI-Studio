@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
 
+from tests.render_fakes import fake_rendering, write_test_voice
 from config.settings import load_config
 from core import database as db
 from core.exceptions import TTSProviderError, WorkflowPolicyError
@@ -14,7 +16,6 @@ from core.workflow import WORKFLOW_STAGES
 from services.ai_providers import AIProvider
 from services.orchestrator_service import (
     create_weekly_plan_slot,
-    queue_weekly_plan_for_approval,
     run_automated_production_for_idea,
     run_step_with_retries,
 )
@@ -141,9 +142,9 @@ class _SampleTTSProvider(TTSProvider):
         spoken = apply_pronunciation_map(text, pronunciation_map)
         output_mp3_path.parent.mkdir(parents=True, exist_ok=True)
         output_srt_path.parent.mkdir(parents=True, exist_ok=True)
-        output_mp3_path.write_bytes(b"ID3sampleaudio")
         srt_text, dur = build_fallback_srt(spoken)
         output_srt_path.write_text(srt_text, encoding="utf-8")
+        write_test_voice(output_mp3_path, srt_text)
         return TTSResult(
             provider_name=self.provider_name,
             voice_name=voice_name,
@@ -291,13 +292,14 @@ class TestEndToEndOrchestration(unittest.TestCase):
         )
 
         # 3. Automated production runs Voiceover -> Visuals -> Video Plan -> Thumbnail -> SEO -> Final Preview -> Publishing Approval
-        ok_auto, msg_auto = run_automated_production_for_idea(
-            self.config,
-            idea_id,
-            tts_provider_instance=tts_provider,
-            ai_provider_instance=ai_provider,
-            use_ai_for_seo=True,
-        )
+        with fake_rendering():
+            ok_auto, msg_auto = run_automated_production_for_idea(
+                dataclasses.replace(self.config, ffmpeg_enabled=True),
+                idea_id,
+                tts_provider_instance=tts_provider,
+                ai_provider_instance=ai_provider,
+                use_ai_for_seo=True,
+            )
         self.assertTrue(ok_auto, msg=msg_auto)
 
         # Notification generated when video is ready for approval

@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any
 from urllib.parse import quote
 
 import requests
 
-from core.logger import get_logger
+from core.logger import get_logger, redact_sensitive_text
 
 logger = get_logger("web_research")
 
@@ -70,7 +69,7 @@ def fetch_wikipedia_sources(query: str, max_results: int = 3, timeout: int = 8) 
                 )
         return refs, None
     except requests.RequestException as exc:
-        return [], f"Wikipedia lookup unavailable: {exc}"
+        return [], redact_sensitive_text(f"Wikipedia lookup unavailable: {exc}")
 
 
 def fetch_hackernews_sources(query: str, max_results: int = 3, timeout: int = 8) -> tuple[list[SourceReference], str | None]:
@@ -102,7 +101,7 @@ def fetch_hackernews_sources(query: str, max_results: int = 3, timeout: int = 8)
                 )
         return refs, None
     except requests.RequestException as exc:
-        return [], f"Hacker News lookup unavailable: {exc}"
+        return [], redact_sensitive_text(f"Hacker News lookup unavailable: {exc}")
 
 
 def fetch_duckduckgo_instant(query: str, timeout: int = 8) -> tuple[list[SourceReference], str | None]:
@@ -132,7 +131,7 @@ def fetch_duckduckgo_instant(query: str, timeout: int = 8) -> tuple[list[SourceR
             )
         return refs, None
     except requests.RequestException as exc:
-        return [], f"DuckDuckGo lookup unavailable: {exc}"
+        return [], redact_sensitive_text(f"DuckDuckGo lookup unavailable: {exc}")
 
 
 def fetch_youtube_competitors(query: str, max_results: int = 5, timeout: int = 8) -> tuple[list[dict[str, str]], str | None]:
@@ -174,7 +173,7 @@ def fetch_youtube_competitors(query: str, max_results: int = 5, timeout: int = 8
                 )
         return videos, None
     except requests.RequestException as exc:
-        return [], f"YouTube Data API search failed: {exc}"
+        return [], redact_sensitive_text(f"YouTube Data API search failed: {exc}")
 
 
 def gather_research_evidence(query: str) -> ResearchEvidenceBundle:

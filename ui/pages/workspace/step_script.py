@@ -8,10 +8,12 @@ import streamlit as st
 
 from config.settings import AppConfig
 from core import database as db
+from core.languages import CONTENT_LANGUAGES, LANGUAGE_KEYS, language_for_idea
 from core.validators import SCRIPT_FORMATS
 from services.project_service import move_project_stage, save_script, submit_approval_decision, submit_for_approval
 from services.script_agent import generate_hinglish_script, save_generated_script
 from ui.pages.workspace._common import (
+    render_production_busy_notice,
     advance_to_step,
     get_preferred_ai_provider_name,
     handle_step_error,
@@ -34,6 +36,8 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
         "true" if config.hybrid_require_script_approval else "false",
     ).lower() in {"1", "true", "yes", "on"}
 
+    busy = render_production_busy_notice(config, idea_id)
+
     with st.container(border=True):
         gen_clicked = render_step_card_header(
             2,
@@ -41,6 +45,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             "Write or generate the script, then continue to Voiceover.",
             cta_label="Generate script",
             cta_key=f"ws_script_gen_{idea_id}",
+            cta_disabled=busy,
         )
 
         col_l, col_r = st.columns([1.5, 1.1])
@@ -49,6 +54,18 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             cur_fmt = str(drafts.get("format_type") or idea.get("script_format") or idea.get("target_format") or fmt_list[0])
             fmt_idx = fmt_list.index(cur_fmt) if cur_fmt in fmt_list else 0
             format_val = st.selectbox("Format", options=fmt_list, index=fmt_idx, key=f"ws_script_fmt_{idea_id}")
+            lang_keys = list(LANGUAGE_KEYS)
+            cur_lang = language_for_idea(idea).key
+            lang_val = st.selectbox(
+                "Language",
+                options=lang_keys,
+                index=lang_keys.index(cur_lang),
+                format_func=lambda k: CONTENT_LANGUAGES[k].label,
+                key=f"ws_script_lang_{idea_id}",
+                help="Sets the script language, the suggested voice and the language YouTube is told.",
+            )
+            if lang_val != (idea.get("content_language") or ""):
+                db.update_video_idea_fields(config.db_path, idea_id, content_language=lang_val)
 
             script_text = st.text_area(
                 "Script text",
@@ -66,7 +83,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                 )
                 tone_val = st.text_input(
                     "Tone / style",
-                    value=str(drafts.get("tone") or "Simple Hinglish + Clear Explanation"),
+                    value=str(drafts.get("tone") or "Simple, clear explanation, energetic, zero clickbait"),
                     key=f"ws_script_tone_{idea_id}",
                 )
                 extra_instr = st.text_input(
@@ -91,8 +108,8 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
             if saved:
                 st.caption(":green[Draft saved]")
 
-            if gen_clicked:
-                with st.spinner("Generating Hinglish script..."):
+            if gen_clicked and not busy:
+                with st.spinner(f"Generating {lang_val} script..."):
                     try:
                         gen_res = generate_hinglish_script(
                             config=config,
@@ -101,6 +118,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                             tone=tone_val,
                             extra_instructions=extra_instr,
                             provider_override=get_preferred_ai_provider_name(config),
+                            language=lang_val,
                         )
                         ok_g, msg_g = save_generated_script(config.db_path, idea_id, gen_res)
                         if ok_g:
@@ -113,7 +131,7 @@ def render(config: AppConfig, idea: dict[str, Any]) -> None:
                                 "Script",
                                 {
                                     "format_type": gen_res.format_type,
-                                    "content": gen_res.full_script,
+                                    "content": gen_res.rendered_content,
                                     "title": gen_res.title,
                                     "tone": tone_val,
                                 },

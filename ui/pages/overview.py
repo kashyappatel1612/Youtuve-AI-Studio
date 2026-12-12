@@ -1,109 +1,129 @@
-"""Overview dashboard page: notifications, 13-stage workflow, readiness & audit trail."""
+"""Overview dashboard: real production progress, what's waiting for you, background jobs, errors and logs."""
 
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
 
 import streamlit as st
 
 from config.settings import AppConfig
 from core import database as db
-from core.workflow import APPROVAL_GATES, WORKFLOW_STAGES
+from core.logger import redact_sensitive_text
+from core.workflow import APPROVAL_GATES, WORKFLOW_STAGES, get_stage_index
 from services.capability_service import get_ffmpeg_status, get_integration_statuses
+from services.job_queue_service import get_queue_summary, list_pipeline_jobs
 from services.youtube_auth import get_auth_status
-from ui.layout import render_page_header, render_table, render_workflow_strip
+from services.youtube_client import quota_blocked_until
+from services.log_reader_service import read_recent_log_problems  # noqa: F401 (re-exported)
+from ui.layout import render_page_header, render_table
+
+
+def _progress(stage: str) -> float:
+    try:
+        return (get_stage_index(stage) + 1) / len(WORKFLOW_STAGES)
+    except (ValueError, KeyError):
+        return 0.0
 
 
 def render(config: AppConfig) -> None:
-    """Render the Overview page with notifications, 13-stage tracker, and audit trail."""
-    render_page_header(
-        title="Overview",
-        subtitle="Studio status, notifications, 13-stage workflow tracking, and complete audit trail.",
-        status_label="Studio Active",
-        status_kind="ok",
-    )
-
     projects = db.list_video_ideas(config.db_path)
-    pipeline_counts = db.get_pipeline_counts(config.db_path)
-    pending_approvals = sum(
-        1
-        for p in projects
-        if p["current_stage"] in APPROVAL_GATES and p["stage_status"] == "Pending Approval"
-    )
+    waiting = [p for p in projects if p["current_stage"] in APPROVAL_GATES and p["stage_status"] == "Pending Approval"]
+    problems = [p for p in projects if p["stage_status"] in {"Blocked", "Failed"} or p.get("last_error")]
+    jobs = get_queue_summary(config.db_path)
     ffmpeg_status = get_ffmpeg_status(config)
     yt_auth = get_auth_status(config)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Video Ideas (SQLite)", len(projects))
-    m2.metric("Pending Approvals", pending_approvals)
-    m3.metric("Video Engine", ffmpeg_status.status_label)
-    m4.metric("YouTube OAuth", "Connected" if yt_auth["authenticated"] else "Not Connected")
+    render_page_header(
+        title="Overview Dashboard",
+        subtitle="Where every video is, what's waiting for you, background jobs, and recent errors. Everything here is read from the studio's own records.",
+        status_label=f"{len(waiting)} waiting for you" if waiting else "Nothing waiting",
+        status_kind="warn" if waiting else "ok",
+    )
 
-    if not ffmpeg_status.available and ffmpeg_status.probe_summary and ffmpeg_status.probe_summary.policy_blocked:
-        st.warning(f"**Video Rendering Status:** {ffmpeg_status.details}")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Videos", len(projects))
+    m2.metric("Waiting for your approval", len(waiting))
+    m3.metric("Need attention", len(problems))
+    m4.metric("Jobs running / queued", f"{jobs.get('running', 0)} / {jobs.get('queued', 0)}")
+    m5.metric("Failed jobs", jobs.get("dead_letter", 0))
 
-    # Notifications panel
-    unread_notifs = db.list_notifications(config.db_path, unread_only=True, limit=10)
-    if unread_notifs:
-        st.subheader(f"Notifications ({len(unread_notifs)} unread)")
-        for notif in unread_notifs:
-            msg_line = f"**{notif['title']}** — {notif['message']} ({notif['created_at']})"
-            if notif["level"] == "success":
-                st.success(msg_line)
-            elif notif["level"] == "warning":
-                st.warning(msg_line)
-            else:
-                st.info(msg_line)
-        if st.button("Mark All Notifications Read", key="ov_mark_read"):
-            db.mark_all_notifications_read(config.db_path)
-            st.rerun()
+    s1, s2, s3 = st.columns(3)
+    s1.caption(f"**Video engine:** {ffmpeg_status.status_label}")
+    s2.caption(f"**YouTube:** {'connected' if yt_auth['authenticated'] else 'not connected'}")
+    blocked_until = quota_blocked_until(config)
+    s3.caption(
+        f"**YouTube quota:** used up until {blocked_until.astimezone().strftime('%d %b %H:%M')}"
+        if blocked_until else "**YouTube quota:** available"
+    )
 
-    st.subheader("13-Stage Workflow Pipeline")
-    active_stage = None
-    active_id = st.session_state.get("selected_project_id")
-    if active_id is not None:
-        selected = next((p for p in projects if p["id"] == active_id), None)
-        if selected:
-            active_stage = selected["current_stage"]
-            st.caption(
-                f"Active project: **#{selected['id']} — {selected['title']}** | "
-                f"Status: `{selected['stage_status']}` | Retries: `{selected.get('retry_count', 0)}`"
-            )
+    unread = db.list_notifications(config.db_path, unread_only=True, limit=10)
+    if unread:
+        with st.expander(f"Notifications ({len(unread)} unread)", expanded=True):
+            for n in unread:
+                line = f"**{n['title']}** - {n['message']} ({n['created_at']})"
+                {"success": st.success, "warning": st.warning}.get(n["level"], st.info)(line)
+            if st.button("Mark all read", key="ov_mark_read"):
+                db.mark_all_notifications_read(config.db_path)
+                st.rerun()
 
-    render_workflow_strip(active_stage, config.ffmpeg_enabled)
-
-    col_left, col_right = st.columns(2)
-    with col_left:
-        st.subheader("Projects by Workflow Stage")
-        stage_rows = [
-            {"Stage": stage, "Projects": pipeline_counts.get(stage, 0)}
-            for stage in WORKFLOW_STAGES
-        ]
-        render_table(stage_rows)
-
-    with col_right:
-        st.subheader("Integration & Policy Readiness")
-        integrations = [
-            {
-                "Component": item.name,
-                "Status": item.status_label,
-                "Notes": item.details,
-            }
-            for item in get_integration_statuses(config)
-        ]
-        render_table(integrations)
-
-    st.subheader("Audit Trail (Recent Activity)")
-    recent = db.list_recent_activity(config.db_path, limit=15)
-    if not recent:
-        st.caption("No activity recorded yet. Start by creating a topic in **Topic Research** or **Content Calendar**.")
+    st.subheader("Production progress")
+    if not projects:
+        st.info("No videos yet. Open **Topic Research** or **Videos** to start one.")
     else:
-        activity_rows = [
+        active = [p for p in projects if p["current_stage"] != WORKFLOW_STAGES[-1]] or projects
+        for p in sorted(active, key=lambda x: str(x.get("updated_at") or ""), reverse=True)[:12]:
+            c1, c2 = st.columns([3, 2])
+            with c1:
+                st.progress(_progress(p["current_stage"]),
+                            text=f"#{p['id']} {str(p.get('seo_title') or p['title'])[:70]}")
+            with c2:
+                status = str(p["stage_status"])
+                colour = "red" if status in {"Blocked", "Failed"} else "orange" if status == "Pending Approval" else "gray"
+                st.caption(f"{p['current_stage']} · :{colour}[{status}]")
+                if p.get("last_error"):
+                    st.caption(f":red[{redact_sensitive_text(str(p['last_error']))[:160]}]")
+
+    st.subheader("Background jobs")
+    recent_jobs = list_pipeline_jobs(config.db_path, limit=12)
+    if not recent_jobs:
+        st.caption("No background jobs yet. They appear when production runs after a topic approval.")
+    else:
+        titles = {p["id"]: p["title"] for p in projects}
+        render_table([
             {
-                "Time (UTC)": row["created_at"],
-                "Project": row["project_title"],
-                "Stage": row["stage"],
-                "Action": row["action"],
-                "Details": row["details"],
+                "Job": f"#{j['id']} {j['job_type']}",
+                "Video": f"#{j['idea_id']} {str(titles.get(j['idea_id'], ''))[:40]}" if j.get("idea_id") else "-",
+                "Status": j["status"],
+                "Attempt": f"{j['attempt']}/{j['max_attempts']}",
+                "Started (UTC)": j.get("started_at") or "-",
+                "Error": redact_sensitive_text(str(j.get("last_error") or ""))[:160],
             }
-            for row in recent
-        ]
-        render_table(activity_rows)
+            for j in recent_jobs
+        ])
+
+    st.subheader("Recent warnings and errors")
+    log_rows = read_recent_log_problems(config.logs_dir)
+    if not log_rows:
+        st.caption("No warnings or errors in the studio log.")
+    else:
+        render_table(log_rows)
+
+    c_left, c_right = st.columns(2)
+    with c_left:
+        with st.expander("Integrations", expanded=False):
+            render_table([
+                {"Component": i.name, "Status": i.status_label, "Notes": i.details}
+                for i in get_integration_statuses(config)
+            ])
+    with c_right:
+        with st.expander("Activity log", expanded=False):
+            recent = db.list_recent_activity(config.db_path, limit=20)
+            if not recent:
+                st.caption("No activity yet.")
+            else:
+                render_table([
+                    {"Time (UTC)": r["created_at"], "Video": r["project_title"], "Stage": r["stage"],
+                     "Action": r["action"], "Details": redact_sensitive_text(str(r["details"] or ""))[:160]}
+                    for r in recent
+                ])

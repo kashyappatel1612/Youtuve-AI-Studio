@@ -11,4 +11,7 @@ gatherUsageStats = false
 
 [server]
 headless = true
+# Only this PC can open the studio (it can upload to your YouTube channel). Remove to allow other devices on your network.
+address = "localhost"
+enableXsrfProtection = true
 fileWatcherType = "poll"

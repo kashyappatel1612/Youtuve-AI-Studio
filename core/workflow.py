@@ -41,6 +41,19 @@ STAGE_STATUS_OPTIONS: tuple[str, ...] = (
     "Completed",
 )
 
+# What the user sees. Stored stage names stay unchanged so existing records and approvals keep working.
+GATE_DISPLAY_NAMES: dict[str, str] = {
+    "Topic Approval": "Topic Approval",
+    "Script Approval": "Script Approval (optional)",
+    "Publishing Approval": "Final Video Approval",
+    "Final Approval": "Final Video Approval",
+}
+
+
+def gate_display_name(stage: str) -> str:
+    return GATE_DISPLAY_NAMES.get(stage, stage)
+
+
 LEGACY_STAGE_MAP: dict[str, str] = {
     "Topic Research": "Research",
     "Script Generation": "Script",
@@ -178,24 +191,11 @@ def get_next_stage(stage_name: str) -> str | None:
     return WORKFLOW_STAGES[idx + 1]
 
 
-def get_previous_stage(stage_name: str) -> str | None:
-    """Return the previous stage in the linear pipeline, or None at the start."""
-    idx = get_stage_index(stage_name)
-    if idx <= 0:
-        return None
-    return WORKFLOW_STAGES[idx - 1]
-
-
 def get_active_approval_gates(require_script_approval: bool = True) -> frozenset[str]:
     """Return active human approval gates based on strict vs. hybrid mode."""
     if require_script_approval:
         return APPROVAL_GATES
     return frozenset({"Topic Approval", "Publishing Approval"})
-
-
-def is_approval_gate(stage_name: str, require_script_approval: bool = True) -> bool:
-    """Return True if the stage is an active human approval gate."""
-    return normalize_stage_name(stage_name) in get_active_approval_gates(require_script_approval)
 
 
 def validate_stage_transition(

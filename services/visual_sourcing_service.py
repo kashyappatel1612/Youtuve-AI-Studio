@@ -6,7 +6,6 @@ import hashlib
 import os
 import re
 import textwrap
-from pathlib import Path
 from typing import Any
 
 import requests

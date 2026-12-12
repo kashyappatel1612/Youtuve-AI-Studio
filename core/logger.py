@@ -18,6 +18,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"([?&](?:key|token|access_token|refresh_token|client_secret)=)[^&\s]+", re.IGNORECASE), r"\1***"),
     (re.compile(r"\bsk-[A-Za-z0-9\-_]{12,}\b"), "sk-***"),
     (re.compile(r"\bAIza[0-9A-Za-z\-_]{16,}\b"), "AIza***"),
+    # Google OAuth access tokens and refresh tokens.
+    (re.compile(r"\bya29\.[0-9A-Za-z\-_.]{16,}"), "ya29.***"),
+    (re.compile(r"(?<![0-9A-Za-z])1//[0-9A-Za-z\-_]{16,}"), "1//***"),
 )
 
 
@@ -60,6 +63,13 @@ class StructuredJsonFormatter(logging.Formatter):
         if record.exc_info:
             payload["exception"] = redact_sensitive_text(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False)
+
+
+class RedactingConsoleFormatter(logging.Formatter):
+    """Human-readable console format that masks API keys and tokens like the JSON file log does."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_sensitive_text(super().format(record))
 
 
 def reset_logging() -> None:
@@ -105,7 +115,7 @@ def setup_logging(logs_dir: Path, level_name: str = "INFO") -> logging.Logger:
     file_handler.setFormatter(StructuredJsonFormatter())
     logger.addHandler(file_handler)
 
-    console_formatter = logging.Formatter(
+    console_formatter = RedactingConsoleFormatter(
         fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

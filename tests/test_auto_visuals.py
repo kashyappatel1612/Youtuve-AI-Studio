@@ -50,6 +50,10 @@ class TestAutoVisualsPipeline(unittest.TestCase):
 
     def setUp(self) -> None:
         _LAST_PROBE_CACHE.clear()
+        # Keep tests independent of whatever image services the real .env has configured.
+        env_patch = patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "", "CLOUDFLARE_API_TOKEN": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
         self.db_path = self.tmp / "av_test.db"
@@ -298,6 +302,120 @@ class TestAutoVisualsPipeline(unittest.TestCase):
                     force_regenerate=True,
                 )
         self.assertEqual(res_hybrid["scenes"][0]["provider"], "gemini_imagen")
+
+    def test_cached_text_cards_are_upgraded_when_an_image_source_exists(self) -> None:
+        idea = db.get_video_idea(self.db_path, self.idea_id)
+        assert idea is not None
+        # First run with no image sources: every scene falls back to a text card.
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": ""}):
+            first = run_auto_visuals_for_idea(self.config, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        self.assertTrue(all(s["provider"] == "studio_card" for s in first["scenes"]))
+        self.assertIn("plain text cards", first["message"])
+        self.assertIn("No image source is configured", first["message"])
+
+        fake_img = {
+            "bytes": _png_bytes((10, 200, 90)), "ext": ".png", "asset_type": "image",
+            "license_status": "Original Creation", "license_source": "Generated via test",
+            "external_id": "x", "provider": "gemini_imagen", "attribution": "AI-generated",
+        }
+        # Second run (no force): a Gemini key now exists, so the cached cards are replaced.
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": ""}):
+            with patch("services.auto_visuals_service.enrich_scenes_with_gemini", side_effect=lambda c, i, sc, **kw: sc):
+                with patch("services.auto_visuals_service._try_gemini_imagen", return_value=fake_img) as gen:
+                    second = run_auto_visuals_for_idea(self.config, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        self.assertEqual(gen.call_count, len(first["scenes"]))
+        self.assertTrue(all(s["provider"] == "gemini_imagen" for s in second["scenes"]))
+        self.assertEqual(second["usage_metrics"]["cards_upgraded"], len(first["scenes"]))
+        self.assertNotIn("text cards.", second["message"])
+        prompt_sent = gen.call_args.args[1]
+        self.assertIn("no text", prompt_sent)
+
+        # Third run: real pictures are cached and reused, no new image calls.
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": ""}):
+            with patch("services.auto_visuals_service._try_gemini_imagen") as gen2:
+                run_auto_visuals_for_idea(self.config, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        gen2.assert_not_called()
+
+    def test_failed_image_calls_explain_the_text_cards(self) -> None:
+        idea = db.get_video_idea(self.db_path, self.idea_id)
+        assert idea is not None
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": ""}):
+            with patch("services.auto_visuals_service.enrich_scenes_with_gemini", side_effect=lambda c, i, sc, **kw: sc):
+                with patch("services.auto_visuals_service._try_gemini_imagen", return_value=None):
+                    res = run_auto_visuals_for_idea(self.config, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        self.assertIn("request failed", res["message"])
+        self.assertEqual(res["usage_metrics"]["card_fallbacks"], len(res["scenes"]))
+
+    def test_zero_image_quota_stops_after_one_call(self) -> None:
+        idea = db.get_video_idea(self.db_path, self.idea_id)
+        assert idea is not None
+        quota_resp = MagicMock()
+        quota_resp.status_code = 429
+        quota_resp.text = "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"
+        quota_resp.headers = {}
+
+        def _raise() -> None:
+            import requests as _rq
+
+            raise _rq.HTTPError("429 Client Error", response=quota_resp)
+
+        quota_resp.raise_for_status.side_effect = _raise
+        cfg = type(self.config)(**{**self.config.__dict__, "gemini_image_model": "gemini-3.1-flash-image"})
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": ""}):
+            with patch("services.auto_visuals_service.enrich_scenes_with_gemini", side_effect=lambda c, i, sc, **kw: sc):
+                with patch("services.auto_visuals_service.time.sleep") as slept:
+                    with patch("services.auto_visuals_service.requests.request", return_value=quota_resp) as req:
+                        res = run_auto_visuals_for_idea(cfg, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        self.assertEqual(req.call_count, 1)
+        slept.assert_not_called()
+        self.assertIn("free tier", res["message"])
+
+    def test_cloudflare_used_when_gemini_has_no_image_quota(self) -> None:
+        idea = db.get_video_idea(self.db_path, self.idea_id)
+        assert idea is not None
+        cf_resp = MagicMock()
+        cf_resp.status_code = 200
+        cf_resp.json.return_value = {"result": {"image": base64.b64encode(_png_bytes()).decode()}, "success": True}
+        seen_urls: list[str] = []
+
+        def fake_request(method, url, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            seen_urls.append(url)
+            self.assertIn("Bearer cf_token", kwargs["headers"]["Authorization"])
+            return cf_resp
+
+        env = {"GEMINI_API_KEY": "", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": "",
+               "CLOUDFLARE_ACCOUNT_ID": "acc123", "CLOUDFLARE_API_TOKEN": "cf_token"}
+        with patch.dict(os.environ, env):
+            with patch("services.auto_visuals_service.requests.request", side_effect=fake_request):
+                res = run_auto_visuals_for_idea(self.config, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        self.assertTrue(all(s["provider"] == "cloudflare_ai" for s in res["scenes"]))
+        self.assertTrue(all("/accounts/acc123/ai/run/@cf/" in u for u in seen_urls))
+        self.assertEqual(res["usage_metrics"]["estimated_cost_usd"], 0.0)
+        self.assertTrue(Path(res["scenes"][0]["asset_path"]).suffix == ".jpg")
+
+    def test_cloudflare_daily_limit_stops_and_explains(self) -> None:
+        idea = db.get_video_idea(self.db_path, self.idea_id)
+        assert idea is not None
+        limit_resp = MagicMock()
+        limit_resp.status_code = 429
+        limit_resp.text = '{"errors":[{"message":"you have used up your daily free allocation of 10,000 neurons"}]}'
+        limit_resp.headers = {}
+
+        def _raise() -> None:
+            import requests as _rq
+
+            raise _rq.HTTPError("429", response=limit_resp)
+
+        limit_resp.raise_for_status.side_effect = _raise
+        env = {"GEMINI_API_KEY": "", "PEXELS_API_KEY": "", "PIXABAY_API_KEY": "",
+               "CLOUDFLARE_ACCOUNT_ID": "acc123", "CLOUDFLARE_API_TOKEN": "cf_token"}
+        with patch.dict(os.environ, env):
+            with patch("services.auto_visuals_service.time.sleep") as slept:
+                with patch("services.auto_visuals_service.requests.request", return_value=limit_resp) as req:
+                    res = run_auto_visuals_for_idea(self.config, idea, visual_mode_override="hybrid", flag_for_approval=False)
+        self.assertEqual(req.call_count, 1)
+        slept.assert_not_called()
+        self.assertIn("free daily image allowance", res["message"])
 
     def test_manual_mode_and_per_scene_regenerate_replace(self) -> None:
         idea = db.get_video_idea(self.db_path, self.idea_id)

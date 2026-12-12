@@ -10,7 +10,8 @@ import streamlit as st
 from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
-from services.youtube_auth import authenticate_desktop_app, clear_tokens, get_auth_status
+from services.youtube_auth import FORCE_SSL_SCOPE, authenticate_desktop_app, clear_tokens, get_auth_status, has_scope
+from services.youtube_client import quota_blocked_until
 from services.youtube_data_service import (
     YOUTUBE_CATEGORIES,
     default_category_for_studio,
@@ -66,6 +67,23 @@ def render(config: AppConfig) -> None:
                     st.rerun()
                 except StudioError as exc:
                     st.error(str(exc))
+    if auth_status["authenticated"]:
+        caps_ok = has_scope(config, FORCE_SSL_SCOPE)
+        if caps_ok:
+            st.caption(":green[Captions & comments allowed]: subtitle files upload with each video, and you can post the prepared pinned comment.")
+        elif st.button("Allow captions & comments (sign in again)", key="yt_oauth_caps",
+                       help="Adds YouTube's 'manage your videos' permission, needed to upload caption files and post a comment on your own video. Nothing is posted without you clicking."):
+            with st.spinner("Waiting for Google sign-in..."):
+                try:
+                    authenticate_desktop_app(config, include_captions_scope=True)
+                    st.success("Captions & comments allowed.")
+                    st.rerun()
+                except StudioError as exc:
+                    st.error(str(exc))
+    blocked = quota_blocked_until(config)
+    if blocked is not None:
+        st.warning(f"YouTube's daily API quota is used up; uploads wait until about {blocked.astimezone().strftime('%d %b %H:%M')}.")
+
     with b_disc:
         if st.button(
             "Disconnect / Clear Token",
@@ -138,7 +156,7 @@ def render(config: AppConfig) -> None:
         thumb_exists = bool(sel_thumb and sel_thumb.get("image_path") and Path(sel_thumb["image_path"]).exists())
 
         checklist = [
-            ("Final Approval Record in SQLite", has_approval),
+            ("Final Video Approval recorded", has_approval),
             ("Production Preview Approved", bool(project.get("video_preview_approved"))),
             ("Metadata Preview Confirmed", bool(project.get("metadata_preview_approved"))),
             ("Final MP4 Exists in content/drafts/", video_exists),
@@ -149,9 +167,9 @@ def render(config: AppConfig) -> None:
             st.write(f"{'✅' if passed else '⬜'} {label}")
 
         if approval_info and has_approval:
-            st.caption(f"Verified Final Approval #{approval_info['id']} at `{approval_info['decided_at']}`.")
+            st.caption(f"Verified Final Video Approval #{approval_info['id']} at `{approval_info['decided_at']}`.")
         else:
-            st.warning("Upload is blocked until this specific video has an Approved **Final Approval** record.")
+            st.warning("Upload is blocked until this specific video has an approved **Final Video Approval**.")
 
         aud_txt = "Made for Kids" if project.get("made_for_kids") else "General Audience (Not Made for Kids)"
         st.caption(
@@ -188,7 +206,7 @@ def render(config: AppConfig) -> None:
                 key=f"yt_set_thumb_{project['id']}",
             )
             enable_schedule = st.checkbox(
-                "Schedule publish time (UTC; allowed only after Publishing Approval)",
+                "Schedule publish time (UTC; allowed only after Final Video Approval)",
                 value=False,
                 disabled=not has_approval,
                 key=f"yt_sched_chk_{project['id']}",
@@ -211,7 +229,7 @@ def render(config: AppConfig) -> None:
             )
             if has_approval and approved_privacy in {"private", "unlisted"}:
                 st.warning(
-                    f"This project was approved as `{approved_privacy}`. Public visibility needs a new Publishing Approval."
+                    f"This project was approved as `{approved_privacy}`. Public visibility needs a new Final Video Approval."
                 )
                 if st.button(
                     "Request Fresh Public Publishing Approval",
@@ -284,6 +302,7 @@ def render(config: AppConfig) -> None:
                     "Scheduled": h["scheduled_publish_at"] or "—",
                     "Thumb Set": "Yes" if h["thumbnail_uploaded"] else "No",
                     "Status": h["status"],
+                    "Notes / error": (h.get("error_message") or "")[:160],
                 }
                 for h in history
             ]

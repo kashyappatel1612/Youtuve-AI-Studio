@@ -6,6 +6,7 @@ from pathlib import Path
 
 import streamlit as st
 
+from core.validators import safe_upload_name
 from config.settings import AppConfig
 from core import database as db
 from services.project_service import move_project_stage, save_voiceover_notes
@@ -99,7 +100,7 @@ def render(config: AppConfig) -> None:
             if imported_mp3 is None:
                 st.error("Choose an MP3 file first.")
             else:
-                temp_path = config.audio_dir / f".upload_{project['id']}_{imported_mp3.name}"
+                temp_path = config.audio_dir / f".upload_{project['id']}_{safe_upload_name(imported_mp3.name)}"
                 temp_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path.write_bytes(imported_mp3.getvalue())
                 language_code = {"Auto detect": "", "English": "en", "Hindi": "hi"}[transcript_language]

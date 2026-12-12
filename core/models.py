@@ -128,6 +128,9 @@ class VideoIdea(Base):
     seo_tags: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     seo_hashtags: Mapped[str] = mapped_column(String(300), nullable=False, default="")
     seo_chapters: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    seo_keywords: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    seo_pinned_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    seo_thumbnail_text: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     metadata_preview_approved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     made_for_kids: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     selected_hook: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -135,6 +138,10 @@ class VideoIdea(Base):
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     redo_steps_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     step_drafts_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    # Spoken language of the video: "Hinglish", "Hindi" or "English" (drives script, voice and upload language).
+    content_language: Mapped[str] = mapped_column(String(20), nullable=False, default="Hinglish")
+    # Real YouTube search data captured during research (demand / competition); "{}" when not fetched.
+    market_signals_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now

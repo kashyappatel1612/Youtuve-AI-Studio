@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from config.settings import AppConfig
 from core import database as db
@@ -24,12 +24,76 @@ THUMBNAIL_FORMATS: dict[str, tuple[int, int]] = {
     "16:9 Long-form": (1280, 720),
     "9:16 Shorts": (1080, 1920),
 }
+# Older UI labels that mean the same size.
+_FORMAT_ALIASES: dict[str, str] = {"9:16 Shorts Cover": "9:16 Shorts"}
 
+# "Impact" is the default: one huge 2-4 word headline that is readable at phone size.
 LAYOUT_STYLES: tuple[str, ...] = (
+    "Impact",
     "Bold Split",
     "Framed Card",
     "Editorial Gradient",
 )
+
+# Thumbnail text is read in about a second on a phone: keep it to a few big words.
+MAX_HEADLINE_WORDS = 5
+
+_STOPWORDS = frozenset(
+    "a an the and or but of to in on for with from by at as is are was were be been this that these those "
+    "it its your you our we how what why when which who into about every should can will just".split()
+)
+
+
+def normalize_thumbnail_format(format_type: str) -> str:
+    fmt = _FORMAT_ALIASES.get(format_type, format_type)
+    return fmt if fmt in THUMBNAIL_FORMATS else "16:9 Long-form"
+
+
+def _significant_words(text: str) -> list[str]:
+    return [w for w in re.findall(r"[A-Za-z0-9$%'+.#\u0900-\u097f-]+", text) if w.lower().strip(".") not in _STOPWORDS]
+
+
+def short_hook_from_title(title: str, max_words: int = 3) -> str:
+    """Turn a long video title into a 2-5 word thumbnail headline that complements it.
+
+    'Speech Tech Evolution: 1982 DOS vs 2024 AI' -> '1982 DOS VS 2024 AI'
+    'AI Boom vs Railway Mania: Is the Tech Bubble...' -> 'AI BOOM VS RAILWAY MANIA'
+    '5 AI Tools Every College Student Should Use' -> '5 AI TOOLS'
+    """
+    clean = re.sub(r"[\(\[].*?[\)\]]", " ", title or "").strip()
+    vs_parts = re.split(r"\s+vs\.?\s+", clean, maxsplit=1, flags=re.IGNORECASE)
+    if len(vs_parts) == 2:
+        left = vs_parts[0].split(":")[-1]
+        right = vs_parts[1].split(":")[0].split("?")[0]
+        left_words = _significant_words(left)[-2:]
+        right_words = _significant_words(right)[:2]
+        if left_words and right_words:
+            return " ".join([*left_words, "VS", *right_words]).upper()
+    segment = re.split(r"[:?|\u2013\u2014-]\s", clean, maxsplit=1)[0]
+    words = _significant_words(segment) or _significant_words(clean)
+    return " ".join(words[:max_words]).upper() or "WATCH THIS"
+
+
+def _is_text_card_asset(asset: dict[str, Any]) -> bool:
+    """Scene cards are slides of script text: as a thumbnail background they look like a cropped document."""
+    source = str(asset.get("license_source") or "").lower()
+    name = Path(str(asset.get("file_path") or "")).name.lower()
+    return (
+        "scene card" in source
+        or str(asset.get("provider") or "").lower() == "studio_card"
+        or bool(re.search(r"_card\.(png|jpe?g)$", name))
+    )
+
+
+def pick_thumbnail_background(idea: dict[str, Any]) -> str | None:
+    """Best existing picture for the thumbnail: a real image, never a text scene card."""
+    for asset in idea.get("media_assets") or []:
+        if asset.get("asset_type") != "image" or _is_text_card_asset(asset):
+            continue
+        path = str(asset.get("file_path") or "")
+        if path and Path(path).exists():
+            return path
+    return None
 
 
 @dataclass(frozen=True)
@@ -209,6 +273,34 @@ def _apply_background_asset(
         return canvas
 
 
+_YOUTUBE_THUMB_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _has_devanagari(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for ch in text or "")
+
+
+def drawable_hook(text: str, fallback: str = "") -> str:
+    """Thumbnail text this PC can draw: Hindi letters are dropped when Pillow can't shape them."""
+    from services.caption_service import can_draw_devanagari
+
+    text = (text or "").strip()
+    if not _has_devanagari(text) or can_draw_devanagari():
+        return text
+    roman = " ".join(w for w in text.split() if not _has_devanagari(w))
+    return roman or fallback
+
+
+def _save_within_youtube_limit(canvas: Image.Image, output_path: Path) -> None:
+    """Save as PNG; if YouTube's 2 MB thumbnail limit is exceeded, reduce colours until it fits."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output_path, format="PNG", optimize=True)
+    if output_path.stat().st_size > _YOUTUBE_THUMB_MAX_BYTES:
+        canvas.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT).save(
+            output_path, format="PNG", optimize=True
+        )
+
+
 def compose_thumbnail_image(
     output_path: Path,
     format_type: str,
@@ -217,13 +309,28 @@ def compose_thumbnail_image(
     badge_label: str,
     brand_name: str,
     palette_name: str = "Midnight Indigo & Amber",
-    layout_style: str = "Bold Split",
+    layout_style: str = "Impact",
     bg_asset_path: str | None = None,
+    highlight_word: str = "",
 ) -> tuple[int, int]:
     """Compose a readable, high-contrast YouTube thumbnail PNG using Pillow."""
-    width, height = THUMBNAIL_FORMATS.get(format_type, (1280, 720))
+    from services.caption_service import can_draw_devanagari
+
+    if _has_devanagari(f"{headline_text} {subtext}") and not can_draw_devanagari():
+        raise StudioError(
+            "This PC can't draw Hindi (Devanagari) letters correctly, so the thumbnail text would look jumbled. "
+            "Write the thumbnail text in English letters (e.g. 'AI SE PAISE?')."
+        )
+    width, height = THUMBNAIL_FORMATS[normalize_thumbnail_format(format_type)]
     palette = BRAND_PALETTES.get(palette_name, BRAND_PALETTES["Midnight Indigo & Amber"])
     is_vertical = height > width
+
+    if layout_style == "Impact" or layout_style not in LAYOUT_STYLES:
+        canvas = _compose_impact(
+            width, height, palette, headline_text, subtext, badge_label, brand_name, bg_asset_path, highlight_word
+        )
+        _save_within_youtube_limit(canvas, output_path)
+        return width, height
 
     canvas = _draw_gradient_background(width, height, palette)
     canvas = _apply_background_asset(canvas, bg_asset_path, width, height, layout_style, palette)
@@ -262,7 +369,7 @@ def compose_thumbnail_image(
         radius=12,
         fill=palette.accent,
     )
-    draw.text((margin_x + 18, margin_y + 8), clean_badge, font=badge_font, fill=palette.badge_text)
+    draw.text((margin_x + 18, margin_y + 11 - b_box[1]), clean_badge, font=badge_font, fill=palette.badge_text)
 
     # Headline wrapping & hierarchy
     has_split_panel = (
@@ -311,21 +418,174 @@ def compose_thumbnail_image(
         outline=palette.accent,
         width=2,
     )
-    draw.text((margin_x + 17, br_y + 8), clean_brand, font=brand_font, fill=palette.text_primary)
+    draw.text((margin_x + 17, br_y + 10 - br_box[1]), clean_brand, font=brand_font, fill=palette.text_primary)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output_path, format="PNG", optimize=True)
+    _save_within_youtube_limit(canvas, output_path)
     return width, height
 
 
+def _wrap_to_width(
+    draw: ImageDraw.ImageDraw, words: list[str], font: Any, max_width: int
+) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}".strip()
+        if current and draw.textlength(trial, font=font) > max_width:
+            lines.append(current)
+            current = word
+        else:
+            current = trial
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _fit_headline(
+    draw: ImageDraw.ImageDraw,
+    words: list[str],
+    box_w: int,
+    box_h: int,
+    max_lines: int,
+    max_size: int,
+    min_size: int = 40,
+) -> tuple[Any, list[str], int]:
+    """Largest bold font size at which the headline fits the box; returns (font, lines, line_height)."""
+    for size in range(max_size, min_size - 1, -6):
+        font = _load_font(size, bold=True)
+        lines = _wrap_to_width(draw, words, font, box_w)
+        line_h = int(size * 1.08)
+        widest = max((draw.textlength(ln, font=font) for ln in lines), default=0)
+        if len(lines) <= max_lines and line_h * len(lines) <= box_h and widest <= box_w:
+            return font, lines, line_h
+    font = _load_font(min_size, bold=True)
+    return font, _wrap_to_width(draw, words, font, box_w)[:max_lines], int(min_size * 1.08)
+
+
+def _compose_impact(
+    width: int,
+    height: int,
+    palette: BrandPalette,
+    headline_text: str,
+    subtext: str,
+    badge_label: str,
+    brand_name: str,
+    bg_asset_path: str | None,
+    highlight_word: str,
+) -> Image.Image:
+    """Big-text layout: 2-5 huge words with a thick outline and one accent-coloured highlight word."""
+    is_vertical = height > width
+    has_image = bool(bg_asset_path and Path(bg_asset_path).exists())
+
+    canvas = _draw_gradient_background(width, height, palette).convert("RGBA")
+    if has_image:
+        try:
+            with Image.open(str(bg_asset_path)) as raw_img:
+                photo = ImageOps.fit(raw_img.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS)
+            canvas = photo.convert("RGBA")
+        except OSError as exc:
+            logger.warning("Could not load thumbnail background", extra={"context": {"error": str(exc)}})
+            has_image = False
+    if not has_image:
+        # Soft accent glow gives the plain background depth and a focal point.
+        glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+        r = int(max(width, height) * 0.42)
+        cx, cy = (int(width * 0.82), int(height * 0.5)) if not is_vertical else (int(width * 0.5), int(height * 0.78))
+        gdraw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*palette.accent, 95))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=max(width, height) // 9))
+        canvas = Image.alpha_composite(canvas, glow)
+
+    # Darken the text side so the headline stays readable over any picture.
+    shade = Image.new("L", (width, height), 0)
+    sdraw = ImageDraw.Draw(shade)
+    if is_vertical:
+        span = int(height * 0.62)
+        for y in range(span):
+            sdraw.line([(0, y), (width, y)], fill=int(225 * (1 - y / span) ** 1.2))
+    else:
+        span = int(width * (0.78 if has_image else 0.6))
+        for x in range(span):
+            sdraw.line([(x, 0), (x, height)], fill=int(230 * (1 - x / span) ** 1.1))
+    dark = Image.new("RGBA", (width, height), (*palette.bg_primary, 255))
+    dark.putalpha(shade)
+    canvas = Image.alpha_composite(canvas, dark)
+    draw = ImageDraw.Draw(canvas)
+
+    margin_x = int(width * 0.055)
+    margin_y = int(height * 0.07 if not is_vertical else height * 0.06)
+
+    words = (headline_text or "Watch This").upper().split()[:MAX_HEADLINE_WORDS]
+    if is_vertical:
+        box_w, box_h, max_lines, max_size = int(width * 0.88), int(height * (0.42 if has_image else 0.6)), 4, 260
+    else:
+        box_w = int(width * (0.6 if has_image else 0.86))
+        box_h, max_lines, max_size = int(height * 0.66), 3, 200
+    font, lines, line_h = _fit_headline(draw, words, box_w, box_h, max_lines, max_size)
+
+    hl = (highlight_word or (words[-1] if words else "")).upper().strip(".,!?:")
+    stroke = max(4, int(line_h / 13))
+    block_h = line_h * len(lines)
+    if is_vertical and has_image:
+        top = margin_y + int(height * 0.08)  # picture stays visible in the lower half
+    else:
+        top = (height - block_h) // 2 - int(height * 0.03)
+
+    # Small badge above the headline.
+    clean_badge = (badge_label or "").strip().upper()[:22]
+    if clean_badge:
+        badge_font = _load_font(int(line_h * 0.24) if not is_vertical else 44, bold=True)
+        bb = draw.textbbox((0, 0), clean_badge, font=badge_font)
+        bw, bh = bb[2] - bb[0] + 32, bb[3] - bb[1] + 22
+        by = max(margin_y // 2, top - bh - int(line_h * 0.18))
+        draw.rounded_rectangle([margin_x, by, margin_x + bw, by + bh], radius=10, fill=palette.accent)
+        draw.text((margin_x + 16, by + 11 - bb[1]), clean_badge, font=badge_font, fill=palette.badge_text)
+
+    y = top
+    for line in lines:
+        x = margin_x
+        for i, word in enumerate(line.split()):
+            token = word if i == 0 else f" {word}"
+            fill = palette.accent if word.strip(".,!?:").upper() == hl else (255, 255, 255)
+            draw.text((x, y), token, font=font, fill=fill, stroke_width=stroke, stroke_fill=(0, 0, 0))
+            x += draw.textlength(token, font=font)
+        y += line_h
+
+    # Optional very short supporting line (long sentences are unreadable at phone size).
+    if subtext and len(subtext.split()) <= 5:
+        sub_font = _load_font(max(28, int(line_h * 0.3)), bold=True)
+        sb = draw.textbbox((0, 0), subtext.upper(), font=sub_font)
+        sy = y + int(line_h * 0.12)
+        draw.rectangle([margin_x, sy, margin_x + (sb[2] - sb[0]) + 28, sy + (sb[3] - sb[1]) + 20], fill=(0, 0, 0))
+        draw.text((margin_x + 14, sy + 10 - sb[1]), subtext.upper(), font=sub_font, fill=palette.accent)
+
+    clean_brand = (brand_name or "").strip()[:32]
+    if clean_brand:
+        brand_font = _load_font(24 if not is_vertical else 34, bold=True)
+        bb = draw.textbbox((0, 0), clean_brand, font=brand_font)
+        bx = width - (bb[2] - bb[0]) - margin_x
+        by = height - (bb[3] - bb[1]) - int(margin_y * 0.8)
+        draw.text((bx, by - bb[1]), clean_brand, font=brand_font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+
+    draw.rectangle([0, height - 10, width, height], fill=palette.accent)
+    return canvas.convert("RGB")
+
+
 def generate_local_thumbnail_concepts(idea: dict[str, Any], brand: ChannelBrandProfile) -> list[dict[str, str]]:
-    """Create 3 original, non-clickbait thumbnail concepts grounded in the project."""
-    title = idea.get("title", "Practical Guide").strip()
-    category = idea.get("category", "AI").strip()
-    words = [w for w in re.split(r"\s+", title) if w]
-    short_hook = " ".join(words[:5]).upper() if words else "SMART GUIDE"
-    alt_hook = " ".join(words[:4]) if words else title
-    audience = idea.get("target_audience") or "Learners & Creators"
+    """Create 3 honest Impact-style concepts: same short hook, different emphasis and colour (an A/B set)."""
+    title = str(idea.get("title") or "Practical Guide").strip()
+    category = str(idea.get("category") or "AI").strip()
+    title_hook = drawable_hook(short_hook_from_title(title), fallback=category.upper())
+    # The SEO step's thumbnail-text recommendation (complements the title) wins when there is one.
+    seo_hook = drawable_hook(str(idea.get("seo_thumbnail_text") or ""))
+    hook = seo_hook or title_hook
+    hook_words = hook.split()
+
+    # A second angle: the part after the colon, if the title has one ("X: Y" -> Y), else the title hook.
+    after_colon = title.split(":", 1)[1] if ":" in title else ""
+    alt_hook = drawable_hook(short_hook_from_title(after_colon)) if after_colon.strip() else ""
+    if not alt_hook or alt_hook == hook:
+        alt_hook = title_hook if title_hook != hook else hook
 
     palettes = list(BRAND_PALETTES.keys())
     default_pal = brand.default_palette if brand.default_palette in BRAND_PALETTES else palettes[0]
@@ -333,31 +593,34 @@ def generate_local_thumbnail_concepts(idea: dict[str, Any], brand: ChannelBrandP
 
     return [
         {
-            "variant_label": "Variant A - Bold Split",
-            "headline_text": short_hook,
-            "subtext": f"Practical breakdown for {audience}",
+            "variant_label": "Variant A - Big Hook",
+            "headline_text": hook,
+            "highlight_word": hook_words[-1] if hook_words else "",
+            "subtext": "",
             "badge_label": category,
-            "concept_notes": f"High-contrast split layout focusing on '{title}' without clickbait.",
-            "layout_style": "Bold Split",
+            "concept_notes": "Short hook in huge type; last word highlighted.",
+            "layout_style": "Impact",
             "theme_palette": default_pal,
         },
         {
-            "variant_label": "Variant B - Framed Card",
-            "headline_text": alt_hook,
-            "subtext": brand.brand_tagline or "Step-by-Step Explained",
-            "badge_label": f"{category} GUIDE",
-            "concept_notes": f"Clean framed card highlighting key takeaway from '{title}'.",
-            "layout_style": "Framed Card",
-            "theme_palette": default_pal,
-        },
-        {
-            "variant_label": "Variant C - Editorial Accent",
-            "headline_text": f"{category}: { ' '.join(words[:3]) }",
-            "subtext": "Clear facts, real examples & checklist",
-            "badge_label": "EXPLAINED",
-            "concept_notes": f"Editorial accent bar design aligned with '{title}'.",
-            "layout_style": "Editorial Gradient",
+            "variant_label": "Variant B - Colour Test",
+            "headline_text": hook,
+            "highlight_word": hook_words[0] if hook_words else "",
+            "subtext": "",
+            "badge_label": "",
+            "concept_notes": "Same hook, different colour and highlighted word, to compare which gets more clicks.",
+            "layout_style": "Impact",
             "theme_palette": alt_pal,
+        },
+        {
+            "variant_label": "Variant C - Second Angle",
+            "headline_text": alt_hook,
+            "highlight_word": alt_hook.split()[-1] if alt_hook.split() else "",
+            "subtext": "",
+            "badge_label": category,
+            "concept_notes": "Uses the other half of the title as the hook.",
+            "layout_style": "Impact",
+            "theme_palette": default_pal,
         },
     ]
 
@@ -372,9 +635,12 @@ def generate_ai_thumbnail_concepts(
     """Ask the configured AIProvider for 3 original thumbnail concepts grounded in the video."""
     provider = provider_instance or get_ai_provider(config, provider_override=provider_override)
     system_prompt = (
-        "You are a YouTube Thumbnail Art Director. Create 3 original, honest thumbnail concepts "
-        "with short readable overlay text (3-6 words). NEVER use misleading clickbait or fake claims. "
-        "Return ONLY valid JSON."
+        "You are a YouTube Thumbnail Art Director for a faceless channel. Thumbnails are seen at phone size "
+        "for about one second next to the title. Create 3 original, honest concepts. Rules: overlay text is "
+        "2 to 4 BIG words; it must NOT repeat the title, it should add curiosity or emotion the title lacks "
+        "(e.g. a number, a contrast, a result, a short question). Pick one word to highlight in colour. "
+        "Write overlay text in Roman (English) letters only, even for Hindi videos. "
+        "NEVER use misleading clickbait or fake claims. Return ONLY valid JSON."
     )
     user_prompt = f"""Video details:
 - Title: {idea.get('title', '')}
@@ -388,11 +654,13 @@ Return JSON:
   "concepts": [
     {{
       "variant_label": "Variant A - ...",
-      "headline_text": "3-6 punchy honest words",
-      "subtext": "Short supporting phrase",
-      "badge_label": "2-word badge",
-      "concept_notes": "Why this visual hierarchy works for this exact video",
-      "layout_style": "Bold Split"
+      "headline_text": "2-4 punchy honest words that complement (not repeat) the title",
+      "highlight_word": "the one word from headline_text to colour",
+      "subtext": "optional, at most 3 words, or empty",
+      "badge_label": "1-2 word badge or empty",
+      "background_prompt": "one striking image idea for the background: a single clear subject, no text, no logos, no real people",
+      "concept_notes": "Why a viewer would click this for this exact video",
+      "layout_style": "Impact"
     }}
   ]
 }}"""
@@ -408,14 +676,19 @@ Return JSON:
     for idx, item in enumerate(items[:3]):
         if not isinstance(item, dict):
             continue
-        layout = str(item.get("layout_style") or LAYOUT_STYLES[idx % len(LAYOUT_STYLES)])
+        layout = str(item.get("layout_style") or "Impact")
         if layout not in LAYOUT_STYLES:
-            layout = LAYOUT_STYLES[idx % len(LAYOUT_STYLES)]
+            layout = "Impact"
+        headline = drawable_hook(" ".join(str(item.get("headline_text") or "").split()[:MAX_HEADLINE_WORDS]))
         concepts.append(
             {
                 "variant_label": str(item.get("variant_label") or f"Variant {chr(65 + idx)}")[:80],
-                "headline_text": str(item.get("headline_text") or idea.get("title", "Guide"))[:90],
-                "subtext": str(item.get("subtext") or brand.brand_tagline)[:140],
+                "headline_text": headline or drawable_hook(
+                    short_hook_from_title(str(idea.get("title", ""))), fallback=str(idea.get("category") or "AI").upper()
+                ),
+                "highlight_word": str(item.get("highlight_word") or "").strip()[:30],
+                "background_prompt": str(item.get("background_prompt") or "").strip()[:400],
+                "subtext": str(item.get("subtext") or "")[:140],
                 "badge_label": str(item.get("badge_label") or idea.get("category", "AI"))[:24],
                 "concept_notes": str(item.get("concept_notes") or "").strip(),
                 "layout_style": layout,
@@ -427,6 +700,35 @@ Return JSON:
     return concepts
 
 
+def generate_ai_thumbnail_background(
+    config: AppConfig, idea: dict[str, Any], format_type: str, background_prompt: str = ""
+) -> str | None:
+    """Generate one background picture (Gemini, else Cloudflare); None if unavailable or it fails."""
+    from services.auto_visuals_service import cloudflare_image_configured, generate_ai_image  # heavy module
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key and not cloudflare_image_configured():
+        logger.info("AI thumbnail background skipped: no Gemini key or Cloudflare image service configured")
+        return None
+
+    is_vertical = normalize_thumbnail_format(format_type) == "9:16 Shorts"
+    subject = background_prompt or f"a striking visual metaphor for: {idea.get('title', '')}"
+    empty_side = "the top half" if is_vertical else "the left half"
+    prompt = (
+        f"YouTube thumbnail background. {subject}. One bold, clear subject placed on the "
+        f"{'bottom' if is_vertical else 'right'} side; keep {empty_side} simple and darker for large headline text. "
+        "Vivid saturated colours, strong contrast, cinematic lighting, sharp focus. "
+        "No text, no letters, no logos, no watermarks, no real or famous people."
+    )
+    result = generate_ai_image(config, prompt, "9:16" if is_vertical else "16:9", api_key)
+    if not result:
+        return None
+    out = config.thumbnails_dir / "backgrounds" / f"idea_{idea['id']}_bg_{result['external_id']}{result['ext']}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(result["bytes"])
+    return str(out)
+
+
 def create_thumbnail_variations(
     config: AppConfig,
     idea: dict[str, Any],
@@ -435,11 +737,16 @@ def create_thumbnail_variations(
     bg_asset_path: str | None = None,
     provider_override: str | None = None,
     provider_instance: AIProvider | None = None,
+    ai_background: bool = False,
 ) -> tuple[bool, str, list[int]]:
-    """Generate, compose with Pillow, and save multiple thumbnail variations in SQLite."""
+    """Generate, compose with Pillow, and save multiple thumbnail variations in SQLite.
+
+    ai_background=True asks the Gemini image model (GEMINI_API_KEY) for one background picture,
+    shared by all variations, when no custom/real image is available.
+    """
     try:
         brand = load_brand_profile(config.db_path)
-        chosen_fmt = format_type if format_type in THUMBNAIL_FORMATS else "16:9 Long-form"
+        chosen_fmt = normalize_thumbnail_format(format_type)
 
         if use_ai_concepts:
             concepts = generate_ai_thumbnail_concepts(
@@ -452,10 +759,19 @@ def create_thumbnail_variations(
         else:
             concepts = generate_local_thumbnail_concepts(idea, brand)
 
+        bg_note = ""
+        if not bg_asset_path and ai_background:
+            bg_asset_path = generate_ai_thumbnail_background(
+                config, idea, chosen_fmt, next((c.get("background_prompt", "") for c in concepts if c.get("background_prompt")), "")
+            )
+            if not bg_asset_path:
+                from services.auto_visuals_service import image_quota_block_reason
+
+                bg_note = " AI background picture failed: " + (
+                    image_quota_block_reason() or "the Gemini image request did not return a picture (see logs)."
+                )
         if not bg_asset_path:
-            img_assets = [a for a in (idea.get("media_assets") or []) if a.get("asset_type") == "image"]
-            if img_assets:
-                bg_asset_path = img_assets[0]["file_path"]
+            bg_asset_path = pick_thumbnail_background(idea)
 
         existing_count = len(idea.get("thumbnails") or [])
         created_ids: list[int] = []
@@ -475,11 +791,13 @@ def create_thumbnail_variations(
                 palette_name=concept["theme_palette"],
                 layout_style=concept["layout_style"],
                 bg_asset_path=bg_asset_path,
+                highlight_word=concept.get("highlight_word", ""),
             )
             comp_payload = {
                 "badge_label": concept["badge_label"],
                 "layout_style": concept["layout_style"],
                 "bg_asset_path": bg_asset_path or "",
+                "highlight_word": concept.get("highlight_word", ""),
             }
             thumb_id = db.create_thumbnail_variant(
                 db_path=config.db_path,
@@ -507,7 +825,7 @@ def create_thumbnail_variations(
             action="Thumbnails Generated",
             details=f"Created {len(created_ids)} {chosen_fmt} Pillow variations",
         )
-        return True, f"Created {len(created_ids)} {chosen_fmt} thumbnail variations.", created_ids
+        return True, f"Created {len(created_ids)} {chosen_fmt} thumbnail variations.{bg_note}", created_ids
     except StudioError as exc:
         return False, str(exc), []
 
@@ -524,9 +842,15 @@ def edit_and_recompose_thumbnail(
     layout_style: str,
     brand_name: str,
     bg_asset_path: str | None = None,
+    highlight_word: str | None = None,
 ) -> tuple[bool, str]:
     """Edit a saved thumbnail variation and re-render its PNG via Pillow."""
     try:
+        if highlight_word is None:
+            try:
+                highlight_word = str(json.loads(thumbnail.get("composition_json") or "{}").get("highlight_word") or "")
+            except (TypeError, ValueError):
+                highlight_word = ""
         out_path = Path(thumbnail["image_path"]) if thumbnail.get("image_path") else (
             config.thumbnails_dir / f"idea_{thumbnail['idea_id']}_thumb_{thumbnail['id']}.png"
         )
@@ -540,11 +864,13 @@ def edit_and_recompose_thumbnail(
             palette_name=theme_palette,
             layout_style=layout_style,
             bg_asset_path=bg_asset_path,
+            highlight_word=highlight_word,
         )
         comp_payload = {
             "badge_label": badge_label,
             "layout_style": layout_style,
             "bg_asset_path": bg_asset_path or "",
+            "highlight_word": highlight_word,
         }
         db.update_thumbnail_variant(
             db_path=config.db_path,

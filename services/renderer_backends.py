@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import json
 import re
+import time
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -125,6 +127,66 @@ def _clean_proc_output(proc: subprocess.CompletedProcess[str]) -> str:
     return raw[:240]
 
 
+# Windows takes ~20-30 s to refuse a blocked ffmpeg.exe, and every render used to test it twice.
+# A block is remembered for a day (or until the file changes), so renders start straight away.
+FFMPEG_BLOCK_MEMORY_SECONDS = 24 * 3600
+_FFMPEG_BLOCK_MEMORY: dict[str, tuple[float, BackendProbeResult]] = {}
+
+
+def _ffmpeg_block_file(config: AppConfig) -> Path:
+    return Path(config.db_path).parent / "renderer_ffmpeg_block.json"
+
+
+def _ffmpeg_fingerprint(target: str) -> str:
+    try:
+        st = Path(target).stat()
+        return f"{Path(target).resolve()}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return str(target)
+
+
+def _remembered_ffmpeg_block(config: AppConfig, target: str) -> BackendProbeResult | None:
+    fp = _ffmpeg_fingerprint(target)
+    hit = _FFMPEG_BLOCK_MEMORY.get(fp)
+    if hit and time.time() - hit[0] < FFMPEG_BLOCK_MEMORY_SECONDS:
+        return hit[1]
+    try:
+        saved = json.loads(_ffmpeg_block_file(config).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if saved.get("fingerprint") != fp or time.time() - float(saved.get("at") or 0) >= FFMPEG_BLOCK_MEMORY_SECONDS:
+        return None
+    result = BackendProbeResult(
+        backend="ffmpeg",
+        display_name=BACKEND_DISPLAY_NAMES["ffmpeg"],
+        available=False,
+        status_label="Blocked by Policy",
+        reason=str(saved.get("reason") or "") + " (remembered from an earlier check)",
+        executable_path=target,
+        is_policy_blocked=True,
+    )
+    _FFMPEG_BLOCK_MEMORY[fp] = (float(saved["at"]), result)
+    return result
+
+
+def _remember_ffmpeg_block(config: AppConfig, target: str, result: BackendProbeResult) -> None:
+    fp = _ffmpeg_fingerprint(target)
+    now = time.time()
+    _FFMPEG_BLOCK_MEMORY[fp] = (now, result)
+    try:
+        _ffmpeg_block_file(config).write_text(
+            json.dumps({"fingerprint": fp, "at": now, "reason": result.reason}), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def forget_ffmpeg_block(config: AppConfig) -> None:
+    """Re-test ffmpeg on the next probe (e.g. after IT allows it)."""
+    _FFMPEG_BLOCK_MEMORY.clear()
+    _ffmpeg_block_file(config).unlink(missing_ok=True)
+
+
 def _probe_native_ffmpeg(config: AppConfig, execute: bool = True) -> BackendProbeResult:
     target = resolve_native_ffmpeg_path(config)
     display_name = BACKEND_DISPLAY_NAMES["ffmpeg"]
@@ -140,6 +202,10 @@ def _probe_native_ffmpeg(config: AppConfig, execute: bool = True) -> BackendProb
                 else "No native ffmpeg.exe found in FFMPEG_PATH or system PATH."
             ),
         )
+
+    remembered = _remembered_ffmpeg_block(config, target) if execute else None
+    if remembered is not None:
+        return remembered
 
     if not execute:
         return BackendProbeResult(
@@ -161,7 +227,7 @@ def _probe_native_ffmpeg(config: AppConfig, execute: bool = True) -> BackendProb
         )
     except (OSError, PermissionError, subprocess.SubprocessError) as exc:
         blocked = is_application_control_error(exc) or isinstance(exc, PermissionError)
-        return BackendProbeResult(
+        result = BackendProbeResult(
             backend="ffmpeg",
             display_name=display_name,
             available=False,
@@ -170,10 +236,25 @@ def _probe_native_ffmpeg(config: AppConfig, execute: bool = True) -> BackendProb
             executable_path=target,
             is_policy_blocked=blocked,
         )
+        if blocked:
+            _remember_ffmpeg_block(config, target, result)
+        return result
 
     output = _clean_proc_output(proc)
     if proc.returncode != 0:
         blocked = is_application_control_error(output)
+        if blocked:
+            result = BackendProbeResult(
+                backend="ffmpeg",
+                display_name=display_name,
+                available=False,
+                status_label="Blocked by Policy",
+                reason=format_policy_block_reason(target, output),
+                executable_path=target,
+                is_policy_blocked=True,
+            )
+            _remember_ffmpeg_block(config, target, result)
+            return result
         return BackendProbeResult(
             backend="ffmpeg",
             display_name=display_name,

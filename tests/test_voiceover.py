@@ -27,6 +27,8 @@ from services.tts_providers import (
 from services.voiceover_service import generate_project_voiceover, import_and_transcribe_voiceover
 
 
+from tests.render_fakes import write_test_voice
+
 class _StubTTSProvider(TTSProvider):
     provider_name = "edge_tts"
 
@@ -49,9 +51,9 @@ class _StubTTSProvider(TTSProvider):
         spoken = apply_pronunciation_map(text, pronunciation_map)
         output_mp3_path.parent.mkdir(parents=True, exist_ok=True)
         output_srt_path.parent.mkdir(parents=True, exist_ok=True)
-        output_mp3_path.write_bytes(b"ID3stubmp3data")
         srt_text, dur = build_fallback_srt(spoken)
         output_srt_path.write_text(srt_text, encoding="utf-8")
+        dur = write_test_voice(output_mp3_path, srt_text)
         return TTSResult(
             provider_name=self.provider_name,
             voice_name=voice_name,
@@ -167,6 +169,8 @@ class TestVoiceoverAndTTS(unittest.TestCase):
         self.assertTrue(updated["voiceover_subtitle_path"].endswith(".srt"))
 
     def test_advance_to_visuals_enforces_approvals_files_and_prevents_duplicates(self) -> None:
+        # Script Approval is optional (off by default); this test covers it switched on.
+        db.set_preference(self.db_path, "hybrid_require_script_approval", "true")
         idea_id = db.create_video_idea(self.db_path, title="Approval Gated Voiceover")
         db.upsert_script(
             self.db_path,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 import time
@@ -9,6 +10,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+from tests.render_fakes import fake_rendering
 
 from PIL import Image
 
@@ -34,6 +37,7 @@ from services.shorts_optimizer_service import (
 )
 from services.thumbnail_service import create_thumbnail_variations
 from services.tts_providers import TTSProvider, TTSResult
+from tests.render_fakes import write_test_voice
 from services.video_production_service import validate_rendered_video
 from services.youtube_auth import save_tokens
 from services.youtube_data_service import upload_approved_video
@@ -51,7 +55,6 @@ class _FakeShortsTTS(TTSProvider):
     def synthesize(self, text, voice_name, speech_rate, pitch, pronunciation_map, output_mp3_path, output_srt_path):
         output_mp3_path.parent.mkdir(parents=True, exist_ok=True)
         output_srt_path.parent.mkdir(parents=True, exist_ok=True)
-        output_mp3_path.write_bytes(b"ID3" + b"\x00" * 512)
         output_srt_path.write_text(
             "\n".join(
                 [
@@ -71,6 +74,7 @@ class _FakeShortsTTS(TTSProvider):
             ),
             encoding="utf-8",
         )
+        write_test_voice(output_mp3_path, output_srt_path.read_text(encoding="utf-8"))
         return TTSResult(
             provider_name="edge_tts",
             voice_name=voice_name,
@@ -88,6 +92,10 @@ class TestShortsViralOptimizationAndMonitoring(unittest.TestCase):
     """End-to-end verification of Shorts Optimizer, Scoring, 2-Gate Approval, Upload Metadata & Analytics."""
 
     def setUp(self) -> None:
+        # The channel duplicate-title lookup has its own test; keep these tests' mocked API replies for the upload.
+        _title_patch = patch("services.youtube_data_service.find_same_title_on_channel", return_value=None)
+        _title_patch.start()
+        self.addCleanup(_title_patch.stop)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
         self.db_path = self.tmp / "shorts_opt.db"
@@ -366,12 +374,13 @@ class TestShortsViralOptimizationAndMonitoring(unittest.TestCase):
                 return {"ok": True, "scenes": [{"scene_number": 1, "asset_path": str(p)}]}
 
             mock_av.side_effect = _fake_av
-            ok_prod, msg_prod = run_automated_production_for_idea(
-                self.config,
-                idea_id,
-                tts_provider_instance=_FakeShortsTTS(),
-                use_ai_for_seo=False,
-            )
+            with fake_rendering():
+                ok_prod, msg_prod = run_automated_production_for_idea(
+                    dataclasses.replace(self.config, ffmpeg_enabled=True),
+                    idea_id,
+                    tts_provider_instance=_FakeShortsTTS(),
+                    use_ai_for_seo=False,
+                )
 
         self.assertTrue(ok_prod, msg_prod)
         final_idea = db.get_video_idea(self.db_path, idea_id)

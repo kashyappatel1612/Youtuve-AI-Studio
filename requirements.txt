@@ -15,3 +15,7 @@ apscheduler==3.11.3
 
 # Optional video composition dependency (install only after a video backend is ready):
 # moviepy>=2.0.0
+
+# Local web API for the React frontend (python -m api)
+fastapi>=0.115
+uvicorn>=0.30

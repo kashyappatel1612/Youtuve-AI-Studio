@@ -10,7 +10,7 @@ from config.settings import AppConfig
 from core import database as db
 from core.exceptions import StudioError
 from core.validators import FOCUS_CATEGORIES, SCRIPT_FORMATS
-from services.job_queue_service import cancel_job, get_queue_summary, list_pipeline_jobs
+from services.job_queue_service import get_queue_summary, list_pipeline_jobs
 from services.orchestrator_service import (
     create_weekly_plan_slot,
     queue_weekly_plan_for_approval,
@@ -270,7 +270,7 @@ def render(config: AppConfig) -> None:
 
     with tab_pubq:
         st.subheader("Post-Approval Scheduled Publishing Queue")
-        st.caption("Only videos with an active approved Publishing Approval enter this release queue.")
+        st.caption("Only videos with an active Final Video Approval enter this release queue.")
         pub_q = list_scheduled_publishes(config.db_path, limit=30)
         render_table(
             [

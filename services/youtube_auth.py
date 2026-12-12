@@ -32,6 +32,10 @@ YOUTUBE_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 )
 
+# Optional extra permission: needed only to upload caption files and post a comment on your own
+# video. Asked for only when you choose "Allow captions & comments"; the basic sign-in is unchanged.
+FORCE_SSL_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+
 TOKEN_FILENAME = "youtube_token.dpapi"
 
 
@@ -234,6 +238,15 @@ def clear_tokens(config: AppConfig, revoke_remote: bool = True) -> bool:
     return False
 
 
+def has_scope(config: AppConfig, scope: str) -> bool:
+    """True when the stored YouTube sign-in includes ``scope``."""
+    try:
+        data = load_tokens(config) or {}
+    except YouTubeAuthError:
+        return False
+    return scope in str(data.get("scope") or "").split()
+
+
 def get_auth_status(config: AppConfig) -> dict[str, Any]:
     """Summarize credentials & token readiness without exposing secrets."""
     secrets_path = find_client_secrets_file(config)
@@ -349,8 +362,17 @@ def get_valid_access_token(config: AppConfig) -> str:
     return str(tokens["access_token"])
 
 
-def authenticate_desktop_app(config: AppConfig, timeout_seconds: int = 180) -> dict[str, Any]:
-    """Run OAuth 2.0 Desktop App PKCE loopback flow and store DPAPI-encrypted tokens."""
+def authenticate_desktop_app(
+    config: AppConfig, timeout_seconds: int = 180, include_captions_scope: bool | None = None
+) -> dict[str, Any]:
+    """Run OAuth 2.0 Desktop App PKCE loopback flow and store DPAPI-encrypted tokens.
+
+    include_captions_scope: also ask for the caption/comment permission. None keeps whatever the
+    current sign-in already has, so reconnecting never silently removes it.
+    """
+    if include_captions_scope is None:
+        include_captions_scope = has_scope(config, FORCE_SSL_SCOPE)
+    scopes = YOUTUBE_SCOPES + ((FORCE_SSL_SCOPE,) if include_captions_scope else ())
     secrets_path = find_client_secrets_file(config)
     if not secrets_path:
         raise YouTubeAuthError(
@@ -391,7 +413,7 @@ def authenticate_desktop_app(config: AppConfig, timeout_seconds: int = 180) -> d
         "client_id": client.client_id,
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": " ".join(YOUTUBE_SCOPES),
+        "scope": " ".join(scopes),
         "access_type": "offline",
         "prompt": "consent",
         "state": csrf_state,

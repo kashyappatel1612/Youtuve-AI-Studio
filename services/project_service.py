@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,18 @@ from core.workflow import (
 logger = get_logger("project_service")
 
 
+def _optional_format_and_language(target_format: str, content_language: str) -> dict[str, str]:
+    from core.languages import LANGUAGE_KEYS
+    from core.validators import SCRIPT_FORMATS
+
+    extra: dict[str, str] = {}
+    if target_format in SCRIPT_FORMATS:
+        extra["target_format"] = target_format
+    if content_language in LANGUAGE_KEYS:
+        extra["content_language"] = content_language
+    return extra
+
+
 def create_topic_project(
     db_path: Path,
     title: str,
@@ -40,8 +53,14 @@ def create_topic_project(
     target_audience: str = "",
     notes: str = "",
     scheduled_date: str | None = None,
+    target_format: str = "",
+    content_language: str = "",
 ) -> tuple[bool, str, int | None]:
-    """Validate input and create a new VideoIdea in Topic Research."""
+    """Validate input and create a new VideoIdea in Topic Research.
+
+    target_format: one of SCRIPT_FORMATS (anything else keeps the long-form default).
+    content_language: a content language key (empty uses the channel default from Settings).
+    """
     try:
         cleaned = validate_topic_idea_input(
             title=title,
@@ -59,8 +78,13 @@ def create_topic_project(
             target_audience=str(cleaned["target_audience"] or ""),
             notes=str(cleaned["notes"] or ""),
             scheduled_date=cleaned["scheduled_date"],
+            **_optional_format_and_language(target_format, content_language),
         )
-        return True, f"Created project '{cleaned['title']}' at Research.", idea_id
+        from services.topic_similarity_service import duplicate_warning, find_similar_topics
+
+        similar = find_similar_topics(db_path, str(cleaned["title"]), exclude_id=idea_id)
+        note = f" Heads-up: {duplicate_warning(similar)}" if similar else ""
+        return True, f"Created project '{cleaned['title']}' at Research.{note}", idea_id
     except StudioError as exc:
         logger.warning("Topic creation failed validation/db", extra={"context": {"error": str(exc)}})
         return False, str(exc), None
@@ -401,10 +425,16 @@ def save_seo_info(
 
 
 def _is_script_approval_required(db_path: Path, override: bool | None = None) -> bool:
+    """Script Approval is an optional third gate (off by default: Topic + Final Video approval only).
+
+    The Settings toggle (studio preference) wins; without one, HYBRID_REQUIRE_SCRIPT_APPROVAL from .env
+    decides, defaulting to off. This matches what the UI shows (it reads the same fallback).
+    """
     if override is not None:
         return override
-    pref = db.get_preference(db_path, "hybrid_require_script_approval", "true").strip().lower()
-    return pref not in {"0", "false", "no", "off"}
+    env_default = os.getenv("HYBRID_REQUIRE_SCRIPT_APPROVAL", "false").strip().lower() in {"1", "true", "yes", "on"}
+    pref = db.get_preference(db_path, "hybrid_require_script_approval", "true" if env_default else "false")
+    return pref.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _check_transition_prerequisites(
@@ -472,14 +502,14 @@ def _check_transition_prerequisites(
                 False,
                 f"Cannot advance to '{target_norm}': Generate at least one Thumbnail variation first.",
             )
-        if ffmpeg_enabled:
-            out_str = (project.get("video_output_path") or "").strip()
-            out_path = Path(out_str) if out_str else None
-            if not out_path or not out_path.exists() or out_path.stat().st_size == 0:
-                return (
-                    False,
-                    f"Cannot advance to '{target_norm}': Final rendered MP4 is missing in content/drafts/.",
-                )
+        out_str = (project.get("video_output_path") or "").strip()
+        out_path = Path(out_str) if out_str else None
+        if not out_path or not out_path.is_file() or out_path.stat().st_size == 0:
+            return (
+                False,
+                f"Cannot advance to '{target_norm}': there is no finished MP4 yet "
+                "(an export package is not a finished video). Create the video or attach a rendered MP4 first.",
+            )
 
     # Final Preview is the point at which all production artifacts are reviewed.
     # Do not let the convenience transition in Approval Center turn into a way to
@@ -808,3 +838,31 @@ def submit_approval_decision(
 
     db.update_video_idea_fields(db_path, idea_id, stage_status="Pending Approval")
     return True, f"Updated approval status to {decision}."
+
+
+def invalidate_if_edited_after_approval(
+    db_path: Path,
+    idea: dict[str, Any],
+    edited_stage: str,
+    reason: str,
+) -> bool:
+    """If an already-approved gate covers `edited_stage`, invalidate downstream approvals & mark redo."""
+    norm = normalize_stage_name(edited_stage)
+    idea_id = int(idea["id"])
+    topic_ok, _ = db.has_stage_approval(db_path, idea_id, ("Topic Approval",))
+    script_ok, _ = db.has_stage_approval(db_path, idea_id, ("Script Approval",))
+    pub_ok, _ = db.has_stage_approval(db_path, idea_id, ("Publishing Approval", "Final Approval"))
+    idx = get_stage_index(norm)
+
+    needs_invalidation = False
+    if idx <= get_stage_index("Topic Approval") and (topic_ok or script_ok or pub_ok or idea.get("video_preview_approved")):
+        needs_invalidation = True
+    elif idx <= get_stage_index("Script Approval") and (script_ok or pub_ok or idea.get("video_preview_approved")):
+        needs_invalidation = True
+    elif pub_ok or idea.get("video_preview_approved"):
+        needs_invalidation = True
+
+    if needs_invalidation:
+        invalidate_downstream_approvals(db_path, idea_id, from_stage=norm, reason=reason)
+        return True
+    return False
