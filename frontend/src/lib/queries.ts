@@ -49,6 +49,8 @@ export const usePublishDetail = (id: number | null) =>
   });
 export const useAnalytics = () => useQuery({ queryKey: ["analytics"], queryFn: api.analytics });
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: api.settings });
+export const useMusicLibrary = () => useQuery({ queryKey: ["music-library"], queryFn: api.musicLibrary });
+export const useMediaLibrary = (kind: "image" | "video") => useQuery({ queryKey: ["media-library", kind], queryFn: () => api.mediaLibrary(kind) });
 export const useVoiceOptions = () => useQuery({ queryKey: ["voice-options"], queryFn: api.voiceOptions, staleTime: 10 * 60_000 });
 export const useVoice = (id: number | null) =>
   useQuery({ queryKey: ["voice", id], queryFn: () => api.voice(id as number), enabled: id != null });

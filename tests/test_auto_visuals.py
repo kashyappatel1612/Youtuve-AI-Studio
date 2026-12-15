@@ -54,6 +54,10 @@ class TestAutoVisualsPipeline(unittest.TestCase):
         env_patch = patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "", "CLOUDFLARE_API_TOKEN": ""})
         env_patch.start()
         self.addCleanup(env_patch.stop)
+        # Openverse (no key needed) is a real network source; keep these tests offline.
+        ov_patch = patch("services.scene_selection_service.find_openverse_picture", return_value=None)
+        ov_patch.start()
+        self.addCleanup(ov_patch.stop)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
         self.db_path = self.tmp / "av_test.db"

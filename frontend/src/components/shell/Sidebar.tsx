@@ -54,7 +54,7 @@ export function Sidebar({
               <div className="mx-auto mb-2 h-px w-6 bg-border" />
             )}
             <ul className="space-y-0.5">
-              {group.items.map((item) => (
+              {group.items.filter((item) => !item.hidden).map((item) => (
                 <li key={item.path}>
                   <Tooltip content={item.label} side="right" disabled={!narrow}>
                     <NavLink

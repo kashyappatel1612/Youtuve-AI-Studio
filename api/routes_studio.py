@@ -427,3 +427,41 @@ def generate_voice(idea_id: int, body: GenerateVoice) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=msg)
     invalidate_if_edited_after_approval(cfg.db_path, idea, "Video Rendering", "Regenerated voiceover audio")
     return {"ok": True, "message": msg, **_voice_state(cfg, _idea(cfg, idea_id))}
+
+
+# ---------------------------------------------------------------------------
+# Delete a video everywhere (database rows and files)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/videos/{idea_id}/delete-preview")
+def video_delete_preview(idea_id: int) -> dict[str, Any]:
+    """What deleting this video would remove. Changes nothing."""
+    from services.video_delete_service import delete_preview
+
+    cfg = get_config()
+    out = delete_preview(cfg, idea_id)
+    if out is None:
+        raise HTTPException(status_code=404, detail="Video not found.")
+    return {**out, "busy": _busy(cfg, idea_id)}
+
+
+@router.delete("/videos/{idea_id}")
+def delete_video(idea_id: int, confirm: int) -> dict[str, Any]:
+    """Permanently delete a video idea: every row that belongs to it and every file made for it.
+
+    `confirm` must repeat the id, so a stray request can't delete the wrong video. Your Media/Music Library
+    and anything on YouTube are left alone.
+    """
+    from services.video_delete_service import delete_video_everywhere
+
+    if confirm != idea_id:
+        raise HTTPException(status_code=422, detail="Confirmation doesn't match this video.")
+    cfg = get_config()
+    if db.get_video_idea(cfg.db_path, idea_id) is None:
+        raise HTTPException(status_code=404, detail="Video not found.")
+    _require_not_busy(cfg, idea_id)
+    try:
+        return delete_video_everywhere(cfg, idea_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

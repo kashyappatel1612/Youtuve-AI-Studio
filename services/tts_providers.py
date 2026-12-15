@@ -133,6 +133,35 @@ def apply_pronunciation_map(text: str, pronunciation_map: dict[str, str] | None)
     return updated
 
 
+_SENT_SPLIT_RE = re.compile(r"(?<=[.?!\u0964\u0965])\s+")
+
+
+def strip_leading_repeat(previous: str, text: str) -> str:
+    """Remove ``previous`` (or its last sentences) from the start of ``text`` when the script repeats it.
+
+    Scripts often start Scene 1 with the hook sentence again; read aloud, the opening would be heard
+    twice. Matching ignores case and punctuation.
+    """
+    prev_sents = [s for s in _SENT_SPLIT_RE.split((previous or "").strip()) if s.strip()]
+    tokens = (text or "").split()
+    norm = [_norm_word(t) for t in tokens]
+    for start in range(len(prev_sents)):  # the whole previous line first, then its last sentence(s)
+        want = [w for w in (_norm_word(t) for t in " ".join(prev_sents[start:]).split()) if w]
+        if not want:
+            continue
+        i, j = 0, 0
+        while i < len(tokens) and j < len(want):
+            if not norm[i]:
+                i += 1
+                continue
+            if norm[i] != want[j]:
+                break
+            i, j = i + 1, j + 1
+        if j == len(want):
+            return " ".join(tokens[i:]).strip()
+    return (text or "").strip()
+
+
 _NARRATION_LABEL_RE = re.compile(r"^\**\s*narration\s*(\([^)]*\))?\s*:\s*\**", re.IGNORECASE)
 
 
@@ -167,7 +196,13 @@ def extract_spoken_narration(script_text: str, scenes: list[dict[str, Any]] | No
             spoken_lines.append(line)
 
     if spoken_lines:
-        return "\n".join(spoken_lines)
+        deduped: list[str] = []
+        for line in spoken_lines:
+            if deduped:
+                line = strip_leading_repeat(deduped[-1], line)
+            if line:
+                deduped.append(line)
+        return "\n".join(deduped)
     if scenes:
         return "\n".join(str(s.get("narration", "")).strip() for s in scenes if s.get("narration"))
     return script_text.strip()

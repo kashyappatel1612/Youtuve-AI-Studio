@@ -38,6 +38,7 @@ import { Progress } from "@/components/ui/Progress";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import type { ShellContext } from "@/components/shell/AppShell";
+import { DeleteVideoButton } from "@/components/studio/DeleteVideo";
 
 export default function OverviewPage() {
   const { data, isLoading, error, refetch } = useOverview();
@@ -339,8 +340,8 @@ function PendingApprovals({ data, loading }: P) {
         ) : (
           <ul className="space-y-1">
             {items.map((a) => (
-              <li key={a.id}>
-                <Link to="/approvals" className="flex items-center gap-3 rounded-md px-2 py-2 transition-colors hover:bg-surface-2">
+              <li key={a.id} className="flex items-center gap-1">
+                <Link to="/approvals" className="flex min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-2 transition-colors hover:bg-surface-2">
                   <Badge tone={a.gate.startsWith("Final") ? "accent" : "warning"}>{a.gate.startsWith("Final") ? "Gate 2" : "Gate 1"}</Badge>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-sm">{a.title}</span>
@@ -349,6 +350,7 @@ function PendingApprovals({ data, loading }: P) {
                     </span>
                   </span>
                 </Link>
+                <DeleteVideoButton id={a.idea_id} title={a.title} />
               </li>
             ))}
           </ul>
@@ -373,9 +375,9 @@ function InProduction({ data, loading }: P) {
         ) : (
           <ul className="space-y-3">
             {items.map((p) => (
-              <li key={p.id}>
+              <li key={p.id} className="flex items-start gap-1">
                 <button
-                  className="w-full rounded-md px-2 py-1.5 text-left transition-colors hover:bg-surface-2"
+                  className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-surface-2"
                   onClick={() => {
                     setProjectId(p.id);
                     navigate(`/library?video=${p.id}`);
@@ -388,6 +390,7 @@ function InProduction({ data, loading }: P) {
                   <Progress value={p.progress} tone={toneForStatus(p.status) === "danger" ? "danger" : "accent"} className="mt-2" />
                   <p className="mt-1 truncate text-[11px] text-faint">{p.last_error || p.status}</p>
                 </button>
+                <DeleteVideoButton id={p.id} title={p.title} className="mt-1" />
               </li>
             ))}
           </ul>
@@ -434,13 +437,14 @@ function VideoTile({ p }: { p: Project }) {
   const { setProjectId } = useCurrentProject();
   const navigate = useNavigate();
   return (
-    <button
-      onClick={() => {
-        setProjectId(p.id);
-        navigate(`/library?video=${p.id}`);
-      }}
-      className="group text-left"
-    >
+    <div className="group relative">
+      <button
+        onClick={() => {
+          setProjectId(p.id);
+          navigate(`/library?video=${p.id}`);
+        }}
+        className="w-full text-left"
+      >
       <div className="relative aspect-[3/4] overflow-hidden rounded-md border border-border bg-bg-subtle">
         {p.thumbnail_url ? (
           <img src={p.thumbnail_url} alt="" loading="lazy" className="h-full w-full object-cover object-top transition-transform duration-500 group-hover:scale-[1.03]" />
@@ -462,7 +466,13 @@ function VideoTile({ p }: { p: Project }) {
       <p className="mt-0.5 text-xs text-faint">
         {p.published ? "Published" : p.stage} · {timeAgo(p.updated_at)}
       </p>
-    </button>
+      </button>
+      <DeleteVideoButton
+        id={p.id}
+        title={p.seo_title || p.title}
+        className="absolute right-2 top-2 bg-black/55 text-white backdrop-blur hover:bg-danger hover:text-white sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+      />
+    </div>
   );
 }
 

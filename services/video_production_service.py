@@ -908,44 +908,32 @@ def _render_with_pyav(
 
             astream = container.add_stream("aac", rate=44100) if has_audio else None
 
-            remaining_preview = 15.0 if preview_only else None
-            global_frame_idx = 0
-            total_frames = sum(max(1, int(round(float(sc.get("duration_sec") or 2.0) * fps))) for sc in scenes)
+            from services.render_motion import iterate_timeline, total_frames as count_frames
+
+            style = dict(timeline_plan.get("render_style") or {})
+            base_tr = style.get("transition") or timeline_plan.get("transition_style") or "crossfade"
+            render_scenes = [{**sc, "transition": sc.get("transition") or base_tr} for sc in scenes]
+            if preview_only:  # a quick look: the first 15 s, at most 4 s per scene
+                kept, left = [], 15.0
+                for sc in render_scenes:
+                    dur = min(float(sc.get("duration_sec") or 2.0), 4.0, left)
+                    if dur <= 0:
+                        break
+                    kept.append({**sc, "duration_sec": dur})
+                    left -= dur
+                render_scenes = kept
+            total = count_frames(render_scenes, fps)
             prog_state: dict[str, float] = {"started": time.time()}
-            for scene_idx, scene in enumerate(scenes):
-                dur = float(scene.get("duration_sec") or 2.0)
-                if preview_only:
-                    dur = min(dur, 4.0)
-                    if remaining_preview is not None:
-                        dur = min(dur, remaining_preview)
-                        remaining_preview = max(0.0, remaining_preview - dur)
-                if dur <= 0:
-                    break
-                frame_count = max(1, int(round(dur * fps)))
-                asset_path = Path(scene["asset_path"])
-                is_video = scene.get("asset_type") == "video" and asset_path.suffix.lower() in {".mp4", ".mov"}
-                if is_video and asset_path.exists():
-                    clip_frames = _sample_video_clip_frames_pyav(av, asset_path, frame_count, width, height)
-                    for f_idx, frame_pil in enumerate(clip_frames):
-                        t_sec = global_frame_idx / fps
-                        frame_pil, cap_hint = draw_captions(frame_pil, t_sec, caption_pages, cap_hint)
-                        for packet in vstream.encode(_to_av_frame(frame_pil)):
-                            container.mux(packet)
-                        global_frame_idx += 1
-                        if not preview_only:
-                            _write_render_progress(target_path, global_frame_idx, total_frames, prog_state)
-                else:
-                    kb_canvas = _load_ken_burns_canvas(asset_path, width, height)
-                    for f_idx in range(frame_count):
-                        progress = f_idx / max(1, frame_count - 1)
-                        frame_pil = _render_ken_burns_frame(kb_canvas, progress, width, height, variant=scene_idx)
-                        t_sec = global_frame_idx / fps
-                        frame_pil, cap_hint = draw_captions(frame_pil, t_sec, caption_pages, cap_hint)
-                        for packet in vstream.encode(_to_av_frame(frame_pil)):
-                            container.mux(packet)
-                        global_frame_idx += 1
-                        if not preview_only:
-                            _write_render_progress(target_path, global_frame_idx, total_frames, prog_state)
+            for g, frame_pil in iterate_timeline(
+                render_scenes, width, height, fps,
+                motion_style=str(style.get("motion") or "calm"),
+                transition_sec=float(style.get("transition_sec") or 0.5),
+            ):
+                frame_pil, cap_hint = draw_captions(frame_pil, g / fps, caption_pages, cap_hint)
+                for packet in vstream.encode(_to_av_frame(frame_pil)):
+                    container.mux(packet)
+                if not preview_only:
+                    _write_render_progress(target_path, g + 1, total, prog_state)
 
             for packet in vstream.encode():
                 container.mux(packet)
@@ -966,7 +954,7 @@ def _render_with_pyav(
         return False, f"PyAV render failed: {exc}"
 
     note = f" {caption_note}" if caption_note else ""
-    return True, f"Rendered via PyAV (`av` with Ken Burns + animated captions): {target_path}.{note}"
+    return True, f"Rendered via PyAV (motion, transitions and word-by-word captions): {target_path}.{note}"
 
 
 def _render_with_opencv(
@@ -1058,18 +1046,47 @@ def _execute_render_with_backend(
 ) -> tuple[bool, str]:
     # Background music is mixed in Python first (ducked under the narration), so every backend,
     # including PyAV which has no mixer of its own, gets the same finished soundtrack.
+    # The soundtrack is mastered too: voice and music levels, ducking, a short music tail, loudness to the
+    # YouTube reference (-14 LUFS) and a -1 dBTP true-peak ceiling. The report is kept next to the video.
     music = str(timeline_plan.get("background_music_path") or "").strip()
     voice = str(timeline_plan.get("audio_path") or "").strip()
     mixed_path: Path | None = None
-    if music and voice and Path(music).exists() and Path(voice).exists():
-        from services.music_library_service import mix_voice_with_music
+    audio_note = ""
+    report: dict[str, Any] | None = None
+    if voice and Path(voice).exists():
+        from services.audio_master import master_soundtrack, summary, write_report
 
         mixed_path = target_path.with_name(target_path.stem + "_mix.wav")
+        has_music = bool(music) and Path(music).exists()
         try:
-            mix_voice_with_music(Path(voice), Path(music), mixed_path, float(timeline_plan.get("music_volume") or 0.15))
+            report = master_soundtrack(
+                Path(voice),
+                mixed_path,
+                music_path=Path(music) if has_music else None,
+                voice_volume=float(timeline_plan.get("voice_volume") or 1.0),
+                music_volume=float(timeline_plan.get("music_volume") or 0.15),
+                max_seconds=20.0 if preview_only else None,
+            )
         except Exception as exc:  # noqa: BLE001
-            return False, f"Background music could not be mixed: {exc}"
-        timeline_plan = {**timeline_plan, "audio_path": str(mixed_path), "background_music_path": ""}
+            mixed_path.unlink(missing_ok=True)
+            if not preview_only:  # never leave an older render's audio report next to this one
+                target_path.with_name(target_path.stem + "_audio.json").unlink(missing_ok=True)
+            if has_music:
+                return False, f"The soundtrack could not be mixed: {exc}"
+            # Voice only: render with the voiceover as it is rather than failing the whole video.
+            logger.warning("Soundtrack levelling skipped", extra={"context": {"error": str(exc)}})
+            mixed_path.unlink(missing_ok=True)
+            mixed_path = None
+            report = None
+            audio_note = " Audio was not levelled (the voiceover couldn't be read for measuring)."
+    if mixed_path is not None and report is not None:
+        if not preview_only:
+            write_report(target_path.with_name(target_path.stem + "_audio.json"), report)
+        audio_note = " " + summary(report) + "."
+        scenes = [dict(sc) for sc in timeline_plan.get("scenes") or []]
+        if report["tail_sec"] and scenes:  # hold the last picture while the music fades out
+            scenes[-1]["duration_sec"] = float(scenes[-1].get("duration_sec") or 2.0) + report["tail_sec"]
+        timeline_plan = {**timeline_plan, "audio_path": str(mixed_path), "background_music_path": "", "scenes": scenes}
     # Render into a temporary file and swap it in only when it's complete, so a failed or
     # interrupted render never leaves a half-written MP4 under the real name.
     tmp_path = target_path.with_name(target_path.stem + ".rendering" + target_path.suffix)
@@ -1088,7 +1105,7 @@ def _execute_render_with_backend(
                 if attempt == 4:
                     return False, f"Could not replace {target_path.name}: the file is open in another program."
                 time.sleep(1.0)
-        return True, msg.replace(str(tmp_path), str(target_path))
+        return True, msg.replace(str(tmp_path), str(target_path)) + audio_note
     finally:
         tmp_path.unlink(missing_ok=True)
         if mixed_path is not None:
@@ -1846,6 +1863,9 @@ def _assemble_auto_visuals_video_unlocked(
     music_path: str | None = None,
     music_volume: float = 0.15,
     flag_for_approval: bool = True,
+    motion_style: str | None = None,
+    transition: str | None = None,
+    voice_volume: float | None = None,
 ) -> tuple[bool, str, Path | None]:
     """Assemble Auto Visuals scenes.json + Ken Burns + MP3 + SRT + intro/outro into content/drafts/idea_<id>/final.mp4.
 
@@ -1863,8 +1883,13 @@ def _assemble_auto_visuals_video_unlocked(
         music_path = ""
         if db.get_preference(config.db_path, "background_music_mode", "auto") == "auto":
             from services.music_library_service import pick_track_for_idea
+            from services.scene_selection_service import auto_music_for_idea
 
-            picked = pick_track_for_idea(config.db_path, idea)
+            try:
+                picked = auto_music_for_idea(config, idea)  # fits the topic and the scenes' moods, rotates
+            except Exception:  # noqa: BLE001 - fall back to the simple rotation
+                logger.warning("Mood-based music pick failed; using rotation", extra={"context": {"idea_id": idea_id}})
+                picked = pick_track_for_idea(config.db_path, idea)
             if picked:
                 music_path = picked["file_path"]
                 music_volume = float(db.get_preference(config.db_path, "background_music_volume", "0.15") or 0.15)
@@ -1896,9 +1921,16 @@ def _assemble_auto_visuals_video_unlocked(
     )
     if chosen_aspect not in ASPECT_RATIOS:
         chosen_aspect = "16:9"
+    from services.render_motion import MOTION_STYLES, choose_resolution, low_res_scenes, normalise_transition
+
     valid_res = RESOLUTION_PRESETS[chosen_aspect]
-    chosen_res = resolution if resolution in valid_res else valid_res[0]
+    chosen_res, res_reason = choose_resolution(chosen_aspect, raw_scenes, resolution if resolution in valid_res else None)
     chosen_transition = transition_style if transition_style in TRANSITION_STYLES else "fade"
+    saved = dict((idea.get("step_drafts") or {}).get("Video") or {})
+    motion = motion_style or str(saved.get("motion") or "calm")
+    motion = motion if motion in MOTION_STYLES else "calm"
+    scene_transition = normalise_transition(transition or str(saved.get("transition") or "crossfade"))
+    voice_gain = float(voice_volume if voice_volume is not None else saved.get("voice_volume") or 1.0)
 
     raw_scenes = _fit_scenes_to_voiceover(idea, raw_scenes)
     full_scenes = _prepend_append_intro_outro(config, raw_scenes)
@@ -1914,6 +1946,8 @@ def _assemble_auto_visuals_video_unlocked(
         "subtitle_path": idea.get("voiceover_subtitle_path", ""),
         "background_music_path": music_path,
         "music_volume": round(max(0.0, min(1.0, float(music_volume))), 2),
+        "voice_volume": round(max(0.0, min(2.0, voice_gain)), 2),
+        "render_style": {"motion": motion, "transition": scene_transition, "transition_sec": 0.5},
         "scenes": full_scenes,
     }
 
@@ -1960,6 +1994,11 @@ def _assemble_auto_visuals_video_unlocked(
         full_diag = probe_all_renderer_backends(config)
         candidate_probes = [item for item in full_diag.attempts if item.available]
         probe_summary = full_diag
+    if config.render_backend == "auto":
+        # PyAV runs the studio's own render engine (motion, cover crop, clips from their best part, word
+        # captions, exact length). The FFmpeg command line is a simpler renderer (letterboxed clips, and
+        # crossfades shorten the video), so in auto mode it is only the fallback.
+        candidate_probes.sort(key=lambda item: item.backend != "pyav")
 
     used_backend: str | None = None
     last_error = ""
@@ -2005,6 +2044,63 @@ def _assemble_auto_visuals_video_unlocked(
     )
     if not out_report.passed:
         return False, "Assembled final.mp4 validation failed: " + "; ".join(out_report.errors), None
+
+    w_out, h_out = parse_resolution(chosen_res)
+    soft = low_res_scenes(raw_scenes, w_out, h_out)
+    audio_file = final_path.with_name(final_path.stem + "_audio.json")
+    try:
+        audio_report = json.loads(audio_file.read_text(encoding="utf-8")) if audio_file.exists() else {}
+    except (OSError, ValueError):
+        audio_report = {}
+    render_report = {
+        "resolution": chosen_res,
+        "resolution_reason": res_reason,
+        "motion": motion,
+        "transition": scene_transition,
+        "low_res_scenes": soft,
+        "audio": audio_report,
+        "backend": used_backend,
+        "rendered_at": time.time(),
+    }
+    qa: dict[str, Any] | None = None
+    if used_backend != "opencv":  # the silent OpenCV fallback is already reported as incomplete
+        from services.render_qa import check_render, failure_message
+
+        sub = Path(str(timeline.get("subtitle_path") or ""))
+        try:
+            qa = check_render(
+                final_path,
+                scenes=raw_scenes,
+                expected_size=(w_out, h_out),
+                voice_sec=float(audio_report.get("voice_sec") or idea.get("voiceover_duration") or total_dur),
+                captions=parse_srt_cues(sub) if timeline.get("subtitle_path") and sub.is_file() else None,
+                audio_report=audio_report or None,
+                licensed_rows=db.list_media_assets(config.db_path, int(idea_id)),
+                low_res=soft,
+            )
+        except Exception as exc:  # noqa: BLE001 - a check that can't run is a failed check, never a silent pass
+            logger.exception("Render checks could not run", extra={"context": {"idea_id": idea_id}})
+            qa = {"passed": False, "fails": 1, "warns": 0, "probe": {},
+                  "checks": [{"key": "qa", "label": "Quality checks", "status": "FAIL",
+                              "details": f"The checks could not read the video: {exc}", "fix": "Create the video again."}]}
+        render_report["qa"] = qa
+    (draft_dir / "render_report.json").write_text(json.dumps(render_report, indent=2), encoding="utf-8")
+    if qa is not None and not qa["passed"]:
+        # Keep the file for inspection, but under a name nothing treats as the finished video.
+        failed = final_path.with_name(final_path.stem + "_failed_checks.mp4")
+        try:
+            failed.unlink(missing_ok=True)
+            final_path.replace(failed)
+        except OSError:
+            logger.warning("Could not move the failed render aside", extra={"context": {"idea_id": idea_id}})
+        db.log_activity(
+            db_path=config.db_path,
+            idea_id=int(idea_id),
+            stage="Video Rendering",
+            action="Render Failed Checks",
+            details="; ".join(f"{c['label']}: {c['details']}" for c in qa["checks"] if c["status"] == "FAIL")[:900],
+        )
+        return False, failure_message(qa), None
 
     db.upsert_generated_video_notes(
         db_path=config.db_path,
@@ -2054,7 +2150,40 @@ def _assemble_auto_visuals_video_unlocked(
         if used_backend == "opencv"
         else ""
     )
-    return True, f"Assembled final video via '{used_backend}'{silent_note}: {final_path}", final_path
+    if music_path and used_backend != "opencv":
+        try:
+            from services.music_library_service import record_music_usage
+
+            record_music_usage(config.db_path, music_path, int(idea_id))
+        except Exception:  # noqa: BLE001 - usage history must never fail a finished render
+            logger.warning("Could not record music usage", extra={"context": {"idea_id": idea_id}})
+    if used_backend != "opencv":
+        try:
+            from services.media_library_service import set_video_media_usage
+
+            manifest = json.loads(scenes_json_file.read_text(encoding="utf-8")) if scenes_json_file.exists() else {}
+            pairs = [
+                (int(sc["library_asset_id"]), int(sc.get("scene_number") or 0))
+                for sc in manifest.get("scenes") or []
+                if isinstance(sc, dict) and sc.get("library_asset_id")
+            ]
+            set_video_media_usage(config.db_path, int(idea_id), pairs)
+        except Exception:  # noqa: BLE001 - usage history must never fail a finished render
+            logger.warning("Could not record library usage", extra={"context": {"idea_id": idea_id}})
+    soft_note = f" {len(soft)} scene(s) use small pictures and may look soft: {', '.join(str(x['scene']) for x in soft)}." if soft else ""
+    audio_note = ""
+    if audio_report:
+        from services.audio_master import summary
+
+        audio_note = " " + summary(audio_report) + "."
+    qa_note = ""
+    if qa is not None:
+        qa_note = f" Checks: {len(qa['checks']) - qa['warns']} passed" + (f", {qa['warns']} to look at" if qa["warns"] else "") + "."
+    return (
+        True,
+        f"Assembled final video via '{used_backend}'{silent_note} at {chosen_res} ({res_reason}): {final_path}.{audio_note}{soft_note}{qa_note}",
+        final_path,
+    )
 
 
 def attach_external_render(config: AppConfig, idea_id: int, source_path: Path) -> tuple[bool, str, Path | None]:

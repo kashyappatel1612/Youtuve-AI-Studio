@@ -27,7 +27,15 @@ VISUAL_STYLES: dict[str, str] = {
     "Minimalist dark studio": "minimalist dark studio design, subtle geometric depth, studio lighting",
     "Vibrant creator explainer": "vibrant digital explainer art, high contrast accent glow, clean background",
 }
-VISUAL_MODES = {"hybrid": "Hybrid (stock first, then AI)", "ai_image": "AI pictures", "stock": "Stock media", "manual": "Only my own files"}
+VISUAL_MODES = {
+    "hybrid": "Hybrid (your library, then stock, then AI)",
+    "ai_image": "AI pictures (reuses AI pictures in your library)",
+    "stock": "Library and stock only (no AI)",
+    "clips": "Video clips (3-4 longer real clips; a picture only where no clip is found)",
+    "manual": "Only my own files",
+}
+MOTION_OPTIONS = {"calm": "Calm (slow zoom and pan)", "lively": "Lively (more movement)", "still": "Still (no movement)"}
+TRANSITION_OPTIONS = {"crossfade": "Crossfade", "fade_black": "Fade through black", "cut": "Cut"}
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_VIDEO_BYTES = 1024 * 1024 * 1024
 
@@ -100,6 +108,14 @@ def _scenes(cfg, idea_id: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 "license": str(sc.get("license_status") or ""),
                 "license_source": str(sc.get("license_source") or ""),
                 "safety_flagged": bool(sc.get("safety_flagged")),
+                "keywords": [str(k) for k in sc.get("stock_keywords") or []][:3],
+                "mood": str(sc.get("mood") or ""),
+                "library_asset_id": int(sc["library_asset_id"]) if sc.get("library_asset_id") else None,
+                "from_library": bool(sc.get("from_library")),
+                "match_reasons": [str(r) for r in sc.get("match_reasons") or []][:4],
+                "motion": str(sc.get("motion") or "auto"),
+                "transition": str(sc.get("transition") or "auto"),
+                "clip_fallback": bool(sc.get("clip_fallback")),
             }
         )
     meta = {
@@ -167,7 +183,12 @@ def production(idea_id: int) -> dict[str, Any]:
     has_export = (export_dir / "manifest.json").exists()
     real = sum(1 for s in scenes if not s["text_card"] and not s["missing"])
     drafts = dict((idea.get("step_drafts") or {}).get("Video") or {})
-    tracks = usable_tracks(cfg.db_path)
+    from services.auto_visuals_service import load_scenes_manifest
+    from services.scene_selection_service import rank_music_for_idea
+
+    music_rank = rank_music_for_idea(cfg.db_path, idea, list((load_scenes_manifest(cfg, idea_id) or {}).get("scenes") or []))
+    tracks = music_rank["tracks"] or usable_tracks(cfg.db_path)
+    top = music_rank["tracks"][0] if music_rank["tracks"] else None
     style_value = str(drafts.get("style") or cfg.visual_style)
     style_label = next((k for k, v in VISUAL_STYLES.items() if v == style_value), "Studio default")
 
@@ -219,18 +240,48 @@ def production(idea_id: int) -> dict[str, Any]:
             "mode": str(drafts.get("visual_mode") or cfg.visual_mode or "hybrid"),
             "music": str(drafts.get("music") or "auto"),
             "aspect": "9:16" if summary["format"] == "short" else "16:9",
+            "motion": str(drafts.get("motion") or "calm"),
+            "transition": str(drafts.get("transition") or "crossfade"),
+            "voice_volume": float(drafts.get("voice_volume") or 1.0),
+            "music_volume": float(drafts.get("music_volume") or db.get_preference(cfg.db_path, "background_music_volume", "0.15") or 0.15),
         },
+        "render_report": _render_report(cfg, idea_id, summary["has_video"]),
         "options": {
             "styles": ["Studio default", *VISUAL_STYLES.keys()],
             "modes": [{"key": k, "label": v} for k, v in VISUAL_MODES.items()],
             "music": [{"key": "auto", "label": "Automatic (from music library)"}, {"key": "none", "label": "No music"}]
-            + [{"key": t["file_path"], "label": f"{t['title']} ({t['mood'] or 'any mood'})"} for t in tracks],
+            + [{"key": t["file_path"], "label": f"{t['title']} ({t['mood'] or 'any mood'})" + (" · best match" if top and t["id"] == top["id"] else ""),
+                "url": media_url(cfg, t["file_path"])}
+               for t in tracks],
             "music_tracks": len(tracks),
+            "motions": [{"key": k, "label": v} for k, v in MOTION_OPTIONS.items()],
+            "transitions": [{"key": k, "label": v} for k, v in TRANSITION_OPTIONS.items()],
             "licenses": list(AUTHORIZED_LICENSE_STATUSES),
+        },
+        "music_pick": {
+            "category": music_rank["category_label"],
+            "moods": music_rank["moods"],
+            "track": {"title": top["title"], "creator": top.get("creator") or "", "mood": top.get("mood") or "",
+                      "category": top.get("category_label") or "", "url": media_url(cfg, top["file_path"])} if top else None,
+            "reasons": top["reasons"] if top else [],
         },
         "jobs": _jobs(cfg, idea_id),
         "logs": _logs(cfg, idea_id),
     }
+
+
+def _render_report(cfg, idea_id: int, has_video: bool) -> dict[str, Any] | None:
+    """What the last render chose and measured (size, motion, soft pictures, loudness), if any."""
+    import json
+
+    try:
+        report = json.loads((cfg.drafts_dir / f"idea_{idea_id}" / "render_report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    # Without a finished video, only show a report whose checks failed (it says why there is no video).
+    if has_video or (isinstance(report.get("qa"), dict) and not report["qa"].get("passed", True)):
+        return report
+    return None
 
 
 class CreateVideo(BaseModel):
@@ -239,6 +290,10 @@ class CreateVideo(BaseModel):
     music: str = Field("auto", max_length=600)
     aspect: str = "9:16"
     force: bool = False
+    motion: str = "calm"
+    transition: str = "crossfade"
+    voice_volume: float = Field(1.0, ge=0.3, le=2.0)
+    music_volume: float = Field(0.15, ge=0.0, le=0.6)
 
 
 def _run_create(cfg, idea_id: int, body: CreateVideo, style: str, music_arg: str | None) -> None:
@@ -261,8 +316,10 @@ def _run_create(cfg, idea_id: int, body: CreateVideo, style: str, music_arg: str
             force_regenerate=body.force,
         )
         update(phase="rendering", visuals_message=str(res.get("message") or ""))
-        volume = float(db.get_preference(cfg.db_path, "background_music_volume", "0.15") or 0.15)
-        ok, msg, _ = assemble_auto_visuals_video(cfg, idea_id, aspect_ratio=body.aspect, music_path=music_arg, music_volume=volume)
+        ok, msg, _ = assemble_auto_visuals_video(
+            cfg, idea_id, aspect_ratio=body.aspect, music_path=music_arg, music_volume=body.music_volume,
+            motion_style=body.motion, transition=body.transition, voice_volume=body.voice_volume,
+        )
         invalidate_if_edited_after_approval(cfg.db_path, idea, "Video Rendering", "Video created or re-rendered")
         db.clear_redo_step(cfg.db_path, idea_id, "Video")
         update(phase="done" if ok else "failed", ok=ok, message=msg, finished=time.time())
@@ -281,6 +338,8 @@ def create_video(idea_id: int, body: CreateVideo) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="Choose one of the listed styles.")
     if body.aspect not in {"9:16", "16:9"}:
         raise HTTPException(status_code=422, detail="Aspect must be 9:16 or 16:9.")
+    if body.motion not in MOTION_OPTIONS or body.transition not in TRANSITION_OPTIONS:
+        raise HTTPException(status_code=422, detail="Choose one of the listed motion and transition options.")
     from services.music_library_service import usable_tracks
 
     if body.music not in {"auto", "none"} and body.music not in {t["file_path"] for t in usable_tracks(cfg.db_path)}:
@@ -296,12 +355,105 @@ def create_video(idea_id: int, body: CreateVideo) -> dict[str, Any]:
     _require_not_busy(cfg, idea_id)
     db.save_step_draft(
         cfg.db_path, idea_id, "Video",
-        {"style_label": body.style, "style": style, "visual_mode": body.mode, "aspect_ratio": body.aspect, "music": body.music},
+        {"style_label": body.style, "style": style, "visual_mode": body.mode, "aspect_ratio": body.aspect, "music": body.music,
+         "motion": body.motion, "transition": body.transition, "voice_volume": body.voice_volume, "music_volume": body.music_volume},
     )
     with _TASKS_LOCK:
         _TASKS[idea_id] = {"phase": "visuals", "ok": None, "message": "", "started": time.time(), "finished": None}
     threading.Thread(target=_run_create, args=(cfg, idea_id, body, style, music_arg), daemon=True, name=f"create-video-{idea_id}").start()
     return production(idea_id)
+
+
+class MixPreview(BaseModel):
+    music: str = Field("auto", max_length=600)
+    voice_volume: float = Field(1.0, ge=0.3, le=2.0)
+    music_volume: float = Field(0.15, ge=0.0, le=0.6)
+
+
+@router.post("/production/{idea_id}/mix-preview")
+def mix_preview(idea_id: int, body: MixPreview) -> dict[str, Any]:
+    """The first 20 s of the finished soundtrack (voice, music, ducking, loudness) to listen to before rendering."""
+    from core.exceptions import StudioError
+    from services.audio_master import master_soundtrack, summary
+
+    cfg = get_config()
+    idea = _idea(cfg, idea_id)
+    voice = Path(str(idea.get("voiceover_audio_path") or ""))
+    if not idea.get("voiceover_audio_path") or not voice.is_file():
+        raise HTTPException(status_code=409, detail="Make the voiceover first.")
+    music, track_title = _music_for(cfg, idea, body.music)
+    out = cfg.drafts_dir / f"idea_{idea_id}" / "mix_preview.wav"
+    try:
+        report = master_soundtrack(voice, out, music_path=music, voice_volume=body.voice_volume,
+                                   music_volume=body.music_volume, max_seconds=20.0, tail_sec=0.0)
+    except StudioError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    url = media_url(cfg, str(out)) or ""
+    url += ("&" if "?" in url else "?") + f"t={int(time.time())}"  # a new link each time, so the player reloads
+    return {"url": url, "track": track_title, "summary": summary(report), "report": report}
+
+
+def _music_for(cfg, idea: dict[str, Any], key: str) -> tuple[Path | None, str]:
+    """The track a music choice means for this video: "auto", "none" or a licensed track's path."""
+    from services.music_library_service import usable_tracks
+    from services.scene_selection_service import auto_music_for_idea
+
+    if key == "auto":
+        picked = auto_music_for_idea(cfg, idea)
+        return (Path(picked["file_path"]), picked["title"]) if picked else (None, "")
+    if key == "none":
+        return None, ""
+    track = next((t for t in usable_tracks(cfg.db_path) if t["file_path"] == key), None)
+    if track is None:
+        raise HTTPException(status_code=422, detail="That music track isn't in your licensed music library.")
+    return Path(track["file_path"]), track["title"]
+
+
+@router.get("/production/{idea_id}/tracks")
+def production_tracks(idea_id: int, music: str = "auto", music_volume: float = 0.15, voice_volume: float = 1.0) -> dict[str, Any]:
+    """Timeline tracks: voice and music outlines (same scale), caption lines and scene cuts."""
+    from core.exceptions import StudioError
+    from services.audio_master import waveforms
+    from services.video_production_service import parse_srt_cues
+
+    cfg = get_config()
+    idea = _idea(cfg, idea_id)
+    voice = Path(str(idea.get("voiceover_audio_path") or ""))
+    if not idea.get("voiceover_audio_path") or not voice.is_file():
+        raise HTTPException(status_code=409, detail="Make the voiceover first.")
+    track_path, title = _music_for(cfg, idea, music)
+    try:
+        waves = waveforms(voice, track_path, music_volume=max(0.0, min(0.6, music_volume)),
+                          voice_volume=max(0.3, min(2.0, voice_volume)))
+    except StudioError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    srt = Path(str(idea.get("voiceover_subtitle_path") or ""))
+    captions = []
+    if idea.get("voiceover_subtitle_path") and srt.is_file():
+        captions = [{"start": float(c["start"]), "end": float(c["end"]), "text": str(c.get("text") or "")} for c in parse_srt_cues(srt)]
+    scenes, _ = _scenes(cfg, idea_id)
+    return {**waves, "music_title": title, "captions": captions,
+            "scenes": [{"number": sc["number"], "start": sc["start"], "end": sc["end"]} for sc in scenes]}
+
+
+class EditScene(BaseModel):
+    motion: str | None = Field(None, max_length=20)
+    transition: str | None = Field(None, max_length=20)
+    duration: float | None = Field(None, gt=0, le=600)
+
+
+@router.patch("/production/{idea_id}/scenes/{scene}")
+def edit_scene_route(idea_id: int, scene: int, body: EditScene) -> dict[str, Any]:
+    """Change one scene's motion, transition into the next scene, or length. Render again to see it."""
+    from services.auto_visuals_service import edit_scene
+
+    cfg = get_config()
+    _idea(cfg, idea_id)
+    _require_not_busy(cfg, idea_id)
+    ok, msg, _ = edit_scene(cfg, idea_id, scene, motion=body.motion, transition=body.transition, duration=body.duration)
+    if not ok:
+        raise HTTPException(status_code=422, detail=msg)
+    return {"ok": True, "message": msg, **production(idea_id)}
 
 
 class RedoScene(BaseModel):
@@ -317,6 +469,46 @@ def redo_scene(idea_id: int, scene: int, body: RedoScene) -> dict[str, Any]:
     _idea(cfg, idea_id)
     _require_not_busy(cfg, idea_id)
     ok, msg, _ = regenerate_single_scene_visual(cfg, idea_id, scene, prompt_override=body.prompt.strip() or None)
+    if not ok:
+        raise HTTPException(status_code=422, detail=msg)
+    return {"ok": True, "message": msg, **production(idea_id)}
+
+
+@router.get("/production/{idea_id}/scenes/{scene}/library")
+def scene_library(idea_id: int, scene: int) -> dict[str, Any]:
+    """Your library's pictures and clips ranked for one scene (best keyword match first)."""
+    from api.routes_library import _asset_out
+    from core.exceptions import StudioError
+    from services.auto_visuals_service import library_candidates_for_scene
+
+    cfg = get_config()
+    _idea(cfg, idea_id)
+    try:
+        data = library_candidates_for_scene(cfg, idea_id, scene)
+    except StudioError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    keep = ("score", "matched", "strong_match", "reasons", "used_in_scene", "current")
+    return {
+        "keywords": data["keywords"],
+        "category": data["category"],
+        "candidates": [{**_asset_out(cfg, {k: v for k, v in c.items() if k not in keep}), **{k: c[k] for k in keep}}
+                       for c in data["candidates"][:60]],
+    }
+
+
+class UseLibrary(BaseModel):
+    asset_id: int = Field(..., ge=1)
+
+
+@router.post("/production/{idea_id}/scenes/{scene}/library")
+def use_scene_library(idea_id: int, scene: int, body: UseLibrary) -> dict[str, Any]:
+    """Put a library picture or clip on one scene. Render the video again afterwards to use it."""
+    from services.auto_visuals_service import use_library_asset_for_scene
+
+    cfg = get_config()
+    _idea(cfg, idea_id)
+    _require_not_busy(cfg, idea_id)
+    ok, msg, _ = use_library_asset_for_scene(cfg, idea_id, scene, body.asset_id)
     if not ok:
         raise HTTPException(status_code=422, detail=msg)
     return {"ok": True, "message": msg, **production(idea_id)}

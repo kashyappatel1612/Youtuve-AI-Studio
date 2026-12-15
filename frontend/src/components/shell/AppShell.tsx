@@ -1,7 +1,7 @@
 import * as D from "@radix-ui/react-dialog";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
-import { Outlet, useLocation } from "react-router";
+import { Outlet, useLocation, useNavigate } from "react-router";
 import { findNav } from "@/lib/nav";
 import { useReducedMotion } from "@/lib/useReducedMotion";
 import { cn } from "@/lib/utils";
@@ -12,7 +12,8 @@ import { Topbar } from "./Topbar";
 
 const COLLAPSE_KEY = "studio-sidebar-collapsed";
 
-export type ShellContext = { openNewVideo: () => void };
+/** openNewVideo goes to Autopilot; openStepByStep is the older dialog that sends the topic to Approval Center. */
+export type ShellContext = { openNewVideo: () => void; openStepByStep: () => void };
 
 export function AppShell() {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSE_KEY) === "1");
@@ -40,7 +41,9 @@ export function AppShell() {
     document.title = nav ? `${nav.label} · YouTube AI Studio` : "YouTube AI Studio";
   }, [location.pathname]);
 
-  const openNewVideo = () => setNewOpen(true);
+  const navigate = useNavigate();
+  const openNewVideo = () => navigate("/make");
+  const openStepByStep = () => setNewOpen(true);
 
   return (
     <div className="flex h-full">
@@ -81,7 +84,7 @@ export function AppShell() {
               transition={{ duration: 0.2, ease: "easeOut" }}
               className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
             >
-              <Outlet context={{ openNewVideo } satisfies ShellContext} />
+              <Outlet context={{ openNewVideo, openStepByStep } satisfies ShellContext} />
             </motion.div>
           </AnimatePresence>
         </main>

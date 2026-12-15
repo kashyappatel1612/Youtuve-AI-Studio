@@ -41,12 +41,17 @@ from core.workflow import normalize_stage_name
 
 logger = get_logger("database")
 
-CURRENT_SCHEMA_VERSION = "007_seo_keywords_pinned_comment"
+CURRENT_SCHEMA_VERSION = "009_library_media"
 _ENGINE_CACHE: dict[str, Engine] = {}
 _SESSION_CACHE: dict[str, sessionmaker[Session]] = {}
 _VERIFIED_SCHEMAS: set[tuple[str, str]] = set()
 
 _MIGRATION_COLUMNS: dict[str, dict[str, str]] = {
+    "library_assets": {
+        "thumb_path": "VARCHAR(350) NOT NULL DEFAULT ''",
+        "phash": "VARCHAR(16) NOT NULL DEFAULT ''",
+        "duplicate_of": "INTEGER",
+    },
     "video_ideas": {
         "category": "VARCHAR(80) NOT NULL DEFAULT 'AI'",
         "competing_videos_summary": "TEXT NOT NULL DEFAULT ''",
@@ -239,6 +244,8 @@ def _record_schema_migrations(engine: Engine) -> None:
         ("005_relative_file_paths", "Store media/voiceover/video/thumbnail file paths relative to the project folder"),
         ("006_language_and_market_signals", "Per-video spoken language and real YouTube demand/competition data"),
         ("007_seo_keywords_pinned_comment", "SEO keywords, pinned-comment suggestion and thumbnail text recommendation"),
+        ("008_library_assets", "Channel-wide asset library (music first) with licence proof, tags and usage history"),
+        ("009_library_media", "Pictures and stock clips in the asset library: thumbnails and near-duplicate hashes"),
     )
     with engine.begin() as conn:
         conn.execute(
@@ -274,7 +281,60 @@ _PATH_COLUMNS: dict[str, tuple[str, ...]] = {
     "voiceovers": ("audio_path", "subtitle_path"),
     "generated_videos": ("background_music_path", "subtitle_path", "preview_path", "output_path"),
     "thumbnails": ("image_path",),
+    "library_assets": ("file_path", "license_proof_path", "thumb_path"),
 }
+
+
+def _move_music_into_library(engine: Engine) -> int:
+    """Move channel-wide music rows (media_assets with no video) into library_assets (idempotent).
+
+    The file stays where it is; only the record moves, keeping its licence fields.
+    """
+    moved = 0
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, file_path, license_status, license_source, rights_notes, duration_seconds, sha256, "
+                "attribution_text, created_at FROM media_assets WHERE idea_id IS NULL AND asset_type = 'music'"
+            )
+        ).fetchall()
+        for row in rows:
+            asset_id, file_path, status, source, notes, duration, digest, credit, created = row
+            try:
+                meta = json.loads(notes or "{}")
+                meta = meta if isinstance(meta, dict) else {}
+            except (TypeError, ValueError):
+                meta = {}
+            digest = digest or f"legacy-media-asset-{asset_id}"
+            exists = conn.execute(text("SELECT 1 FROM library_assets WHERE sha256 = :h"), {"h": digest}).fetchone()
+            if exists is None:
+                conn.execute(
+                    text(
+                        "INSERT INTO library_assets (kind, category, title, creator, mood, file_path, sha256, "
+                        "duration_seconds, provider, external_id, source_url, license_status, license_variant, "
+                        "license_url, license_source, attribution_text, license_proof_path, favourite, downloaded_at, "
+                        "thumb_path, phash) "
+                        "VALUES ('music', '', :title, '', :mood, :fp, :h, :dur, 'manual_upload', '', '', :st, :var, "
+                        "'', :src, :credit, '', 0, :at, '', '')"
+                    ),
+                    {
+                        "title": str(meta.get("title") or Path(str(file_path)).stem)[:200],
+                        "mood": str(meta.get("mood") or "")[:60],
+                        "fp": file_path,
+                        "h": digest,
+                        "dur": duration,
+                        "st": status or "",
+                        "var": str(meta.get("cc_variant") or "")[:30],
+                        "src": source or "",
+                        "credit": credit or "",
+                        "at": created or utc_now().strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                )
+            conn.execute(text("DELETE FROM media_assets WHERE id = :i"), {"i": asset_id})
+            moved += 1
+    if moved:
+        logger.info("Moved music tracks into the asset library", extra={"context": {"rows": moved}})
+    return moved
 
 
 def _relativize_stored_paths(engine: Engine) -> int:
@@ -309,6 +369,7 @@ def init_db(db_path: Path) -> None:
         Base.metadata.create_all(bind=engine)
         _ensure_sqlite_columns(engine)
         _relativize_stored_paths(engine)
+        _move_music_into_library(engine)
         _record_schema_migrations(engine)
         _VERIFIED_SCHEMAS.add((str(db_path.resolve()), CURRENT_SCHEMA_VERSION))
         logger.info(
