@@ -31,6 +31,7 @@ content/audio/*.mp3
 content/subtitles/*.srt
 content/thumbnails/*.png
 content/thumbnails/*.jpg
+content/thumbnails/backgrounds/
 content/previews/*.mp4
 content/drafts/*.mp4
 content/assets/*
@@ -69,3 +70,6 @@ content/music/
 **/.render.lock
 data/*.json
 .claude/
+
+# Media library: downloaded music, pictures, clips and their licence proofs (local only)
+content/library/

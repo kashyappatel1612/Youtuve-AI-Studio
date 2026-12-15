@@ -17,6 +17,8 @@ from api.routes_studio import router as studio_router
 from api.routes_production import router as production_router
 from api.routes_publish import router as publish_router
 from api.routes_settings import router as settings_router
+from api.routes_library import router as library_router
+from api.routes_autopilot import router as autopilot_router
 from core.logger import get_logger, redact_sensitive_text, setup_logging
 
 logger = get_logger("api")
@@ -29,6 +31,16 @@ ALLOWED_ORIGINS = {
     "http://localhost:5173",
 }
 CLIENT_HEADER = "x-studio-client"
+
+
+def _same_local_origin(origin: str, host: str) -> bool:
+    """The page this server itself served (any port), but only on a loopback name.
+
+    Checking the host name stops DNS-rebinding pages (evil.example pointing at 127.0.0.1), whose Host
+    header would carry their own name.
+    """
+    name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return name in {"127.0.0.1", "localhost"} and origin == f"http://{host}"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
@@ -45,7 +57,7 @@ class LocalOnlyGuard(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):  # type: ignore[override]
         if request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
-            if origin and origin not in ALLOWED_ORIGINS:
+            if origin and origin not in ALLOWED_ORIGINS and not _same_local_origin(origin, request.headers.get("host", "")):
                 return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
             if request.method not in SAFE_METHODS and request.headers.get(CLIENT_HEADER) != "web":
                 return JSONResponse({"detail": "Missing X-Studio-Client header."}, status_code=403)
@@ -76,6 +88,8 @@ def create_app() -> FastAPI:
     app.include_router(production_router, prefix="/api")
     app.include_router(publish_router, prefix="/api")
     app.include_router(settings_router, prefix="/api")
+    app.include_router(library_router, prefix="/api")
+    app.include_router(autopilot_router, prefix="/api")
 
     @app.get("/api/media/{rel_path:path}", include_in_schema=False)
     def media(rel_path: str) -> FileResponse:

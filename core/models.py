@@ -616,3 +616,72 @@ class PublishScheduleQueue(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
+
+
+class LibraryAsset(Base):
+    """A reusable, channel-wide asset (music now; images and clips later) with its licence proof.
+
+    One row per file: ``sha256`` and (``provider``, ``external_id``) are unique, so the same track or picture
+    is never stored twice.
+    """
+
+    __tablename__ = "library_assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False, default="music", index=True)
+    category: Mapped[str] = mapped_column(String(40), nullable=False, default="", index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    creator: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    mood: Mapped[str] = mapped_column(String(60), nullable=False, default="")
+    file_path: Mapped[str] = mapped_column(ProjectPath(350), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    file_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    provider: Mapped[str] = mapped_column(String(40), nullable=False, default="manual_upload")
+    external_id: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    source_url: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    license_status: Mapped[str] = mapped_column(String(60), nullable=False, default="")
+    license_variant: Mapped[str] = mapped_column(String(30), nullable=False, default="")
+    license_url: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    license_source: Mapped[str] = mapped_column(String(250), nullable=False, default="")
+    attribution_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    license_proof_path: Mapped[str] = mapped_column(ProjectPath(350), nullable=False, default="")
+    favourite: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    thumb_path: Mapped[str] = mapped_column(ProjectPath(350), nullable=False, default="")
+    # 64-bit difference hash (hex) of the picture or a clip's frame, for spotting near-duplicates.
+    phash: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    duplicate_of: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    downloaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    __table_args__ = (Index("ix_library_assets_provider_external", "provider", "external_id"),)
+
+
+class AssetTag(Base):
+    """A search tag on a library asset."""
+
+    __tablename__ = "asset_tags"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    asset_id: Mapped[int] = mapped_column(
+        ForeignKey("library_assets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tag: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
+
+
+class AssetUsage(Base):
+    """Each time a library asset is used in a video (for rotation, 'delete unused' and licence audits)."""
+
+    __tablename__ = "asset_usage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    asset_id: Mapped[int] = mapped_column(
+        ForeignKey("library_assets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    idea_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("video_ideas.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    scene_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    role: Mapped[str] = mapped_column(String(30), nullable=False, default="music")
+    used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

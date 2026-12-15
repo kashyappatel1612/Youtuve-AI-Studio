@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from core.exceptions import AIProviderError, StudioError
 from core.logger import get_logger, setup_logging
 from services.ai_providers import GeminiProvider, parse_json_response
 from services.asset_service import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, inspect_asset_file
+from services.media_library_service import add_media_asset, get_media
 from services.project_service import invalidate_downstream_approvals, submit_for_approval
 from services.thumbnail_service import BRAND_PALETTES, load_brand_profile
 from services.video_production_service import (
@@ -254,6 +256,15 @@ def _split_long_cue(cue: dict[str, Any], target_sec: float = 6.0, min_sec: float
     return out
 
 
+# "clips" mode: a few longer scenes, each one moving clip (a 45 s Short becomes 3-4 clips).
+CLIP_SCENE_MIN_SEC = 9.0
+CLIP_SCENE_MAX_SEC = 16.0
+
+
+def scene_lengths_for_mode(mode: str) -> tuple[float, float]:
+    return (CLIP_SCENE_MIN_SEC, CLIP_SCENE_MAX_SEC) if mode == "clips" else (4.0, 8.0)
+
+
 def split_srt_into_scenes(
     idea: dict[str, Any],
     srt_path: Path | None = None,
@@ -302,9 +313,9 @@ def split_srt_into_scenes(
 
         grouped.append({"start": round(cur_start, 2), "end": round(cur_end, 2), "text": " ".join(cur_texts)})
 
-        # Merge a tiny trailing scene (< min_sec) into previous scene if total stays <= 9.0s
+        # Merge a tiny trailing scene (< min_sec) into the previous one if the result isn't too long
         if len(grouped) >= 2 and (grouped[-1]["end"] - grouped[-1]["start"]) < min_sec:
-            if (grouped[-1]["end"] - grouped[-2]["start"]) <= 9.0:
+            if (grouped[-1]["end"] - grouped[-2]["start"]) <= max(9.0, max_sec * 1.25):
                 grouped[-2]["end"] = grouped[-1]["end"]
                 grouped[-2]["text"] = f"{grouped[-2]['text']} {grouped[-1]['text']}".strip()
                 grouped.pop()
@@ -315,7 +326,7 @@ def split_srt_into_scenes(
         total_dur = float(idea.get("voiceover_duration") or 0.0)
         if total_dur <= 0:
             total_dur = max(6.0, round(max(10, len(words)) / 2.3, 2))
-        scene_count = max(1, int(round(total_dur / 6.0)))
+        scene_count = max(1, int(round(total_dur / ((min_sec + max_sec) / 2))))
         step = round(total_dur / scene_count, 2)
         chunk = max(1, len(words) // scene_count)
         cursor = 0.0
@@ -486,6 +497,42 @@ def _request_with_retry(
     raise last_exc
 
 
+# Words in a script's visual hint that describe the camera or the edit, not something a camera can film.
+_SHOT_WORDS = frozenset(
+    """fast paced slow cinematic shot shots close closeup wide aerial drone footage scene clip clips cut cuts
+    transition transitioning zoom zooming pan panning motion graphics graphic animation animated overlay
+    overlaying split screen showing shows show followed following then quick quickly montage sequence
+    view views angle angles frame framed b roll broll text title titles logo icon icons style visual visuals
+    looking moving passing glowing ticking highlighting displaying featuring depicting vs versus""".split()
+)
+_HINT_BREAKS = re.compile(r"[,.;:!?()\[\]'\"]|\b(?:of|with|into|onto|on|in|at|by|and|or|to|from|for|over|under|"
+                          r"a|an|the|its|their|his|her|while|as|then|followed)\b", re.I)
+
+
+def offline_stock_keywords(hint: str, fallback: str = "") -> list[str]:
+    """Up to three short, filmable search phrases from a script's visual hint, without any AI call.
+
+    "Close-up of a sensor on a railway track, followed by an engineer" -> ["sensor", "railway track", "engineer"].
+    """
+    from services.scene_selection_service import words as _words
+
+    phrases: list[str] = []
+    for chunk in _HINT_BREAKS.split(hint or ""):
+        run: list[str] = []
+        # Camera words, verbs (-ing) and adverbs (-ly) end a noun phrase too.
+        for w in [*re.findall(r"[a-z][a-z0-9]+", (chunk or "").lower().replace("-", " ")), "|"]:
+            if w == "|" or w in _SHOT_WORDS or w.endswith(("ing", "ly")) or not (_words(w) or w == "ai"):
+                phrase = " ".join(run[-2:])  # the last words of a noun phrase name the thing ("express train")
+                if phrase and phrase not in phrases:
+                    phrases.append(phrase)
+                run = []
+            else:
+                run.append(w)
+    if not phrases and fallback:
+        return offline_stock_keywords(fallback)
+    return phrases[:3]
+
+
 def enrich_scenes_with_gemini(
     config: AppConfig,
     idea: dict[str, Any],
@@ -522,7 +569,8 @@ def enrich_scenes_with_gemini(
         sys_prompt = (
             "You are a faceless YouTube visual director. For each scene JSON item, return strict JSON "
             "with key `scenes` (list of objects with `scene_number`, `visual_prompt`, `stock_keywords` "
-            "(2 to 3 concise stock search phrases), `mood`). Maintain this exact consistent visual style "
+            "(2 to 3 concise stock search phrases in English, 1 to 3 words each, naming concrete things a camera "
+            "can film such as 'city traffic', 'ocean waves' or 'typing keyboard', never abstract ideas), `mood`). Maintain this exact consistent visual style "
             f"across EVERY scene: '{style}'. NEVER depict copyrighted characters, brands, logos, or real recognizable people."
         )
         usr_prompt = json.dumps(
@@ -580,15 +628,10 @@ def enrich_scenes_with_gemini(
 
         raw_kws = ai_item.get("stock_keywords") or []
         if not isinstance(raw_kws, list) or not raw_kws:
-            base_kw = _clean_scene_keywords(
-                f"{scene.get('script_visual_hint', '')} {safe_narration}",
-                idea.get("category", "technology"),
-            )
-            kw_words = base_kw.split()
-            raw_kws = [
-                base_kw,
-                " ".join(kw_words[:2]) if len(kw_words) >= 2 else f"{base_kw} concept",
-            ]
+            # No AI answer for this scene: pick the filmable things named in the script's visual hint.
+            raw_kws = offline_stock_keywords(
+                str(scene.get("script_visual_hint") or ""), f"{idea.get('title', '')} {idea.get('category', '')}"
+            ) or [_clean_scene_keywords(str(idea.get("title") or ""), str(idea.get("category") or "technology"))]
         cleaned_kws: list[str] = []
         for kw in raw_kws[:3]:
             s_kw, kw_flag, kw_notes = screen_prompt_for_safety(str(kw))
@@ -651,6 +694,7 @@ def _try_pexels_stock(
     keywords: list[str],
     orientation: str,
     api_key: str,
+    videos_only: bool = False,
 ) -> dict[str, Any] | None:
     """Try Pexels video clips first, then Pexels photos."""
     headers = {"Authorization": api_key}
@@ -688,6 +732,8 @@ def _try_pexels_stock(
         except (requests.ConnectionError, requests.Timeout) as exc:
             logger.warning("Pexels video lookup skipped", extra={"context": {"query": query, "error": str(exc)}})
 
+        if videos_only:
+            continue
         # 2. Pexels Photo search fallback
         try:
             resp = _request_with_retry(
@@ -726,6 +772,7 @@ def _try_pixabay_stock(
     keywords: list[str],
     orientation: str,
     api_key: str,
+    videos_only: bool = False,
 ) -> dict[str, Any] | None:
     """Try Pixabay videos first, then Pixabay photos."""
     px_orientation = "vertical" if orientation == "portrait" else "horizontal"
@@ -761,6 +808,8 @@ def _try_pixabay_stock(
         except (requests.ConnectionError, requests.Timeout) as exc:
             logger.warning("Pixabay video lookup skipped", extra={"context": {"query": query, "error": str(exc)}})
 
+        if videos_only:
+            continue
         # 2. Pixabay Image API
         try:
             resp = _request_with_retry(
@@ -974,7 +1023,16 @@ def _sync_scene_asset_db(
     )
 
 
-def acquire_scene_visual(
+def acquire_scene_visual(config: AppConfig, idea: dict[str, Any], scene: dict[str, Any], *, visual_mode: str,
+                         **kwargs: Any) -> dict[str, Any]:
+    """Get the scene's visual (see _acquire_scene_visual). In "clips" mode a scene that ends up with a
+    picture instead of a moving clip is marked ``clip_fallback`` so the page can say so."""
+    updated = _acquire_scene_visual(config, idea, scene, visual_mode=visual_mode, **kwargs)
+    updated["clip_fallback"] = visual_mode == "clips" and updated.get("asset_type") != "video"
+    return updated
+
+
+def _acquire_scene_visual(
     config: AppConfig,
     idea: dict[str, Any],
     scene: dict[str, Any],
@@ -985,8 +1043,23 @@ def acquire_scene_visual(
     allow_card_fallback: bool = True,
     allow_external_apis: bool = True,
     usage_metrics: dict[str, Any] | None = None,
+    exclude_library_ids: set[int] | None = None,
+    library: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Acquire or reuse cached visual asset for a single scene according to VISUAL_MODE."""
+    """Acquire or reuse cached visual asset for a single scene according to VISUAL_MODE.
+
+    Order: the cached file for this scene, then your media library (best keyword match not already in
+    this video), then stock (Pexels/Pixabay with a key, then Openverse photos), then AI pictures, then a
+    text slide. New stock and AI pictures are also saved into the library so later videos can reuse them.
+    ``exclude_library_ids`` holds library items already used by other scenes of this video.
+    """
+    from services.scene_selection_service import (
+        find_openverse_picture,
+        find_wikimedia_clip,
+        media_category_for,
+        pick_library_asset,
+    )
+
     idea_id = int(idea["id"])
     scene_num = int(scene["scene_number"])
     assets_dir = get_project_assets_cache_dir(config, idea_id)
@@ -999,6 +1072,18 @@ def acquire_scene_visual(
 
     metrics.setdefault("card_fallbacks", 0)
     metrics.setdefault("cards_upgraded", 0)
+    metrics.setdefault("library_hits", 0)
+    exclude = exclude_library_ids if exclude_library_ids is not None else set()
+    category = media_category_for(idea, [scene])
+    lib_steps = {"ai_image": ("only",), "stock": ("exclude",), "hybrid": ("exclude", "only"),
+                 "clips": ("exclude", "only")}.get(visual_mode, ())
+
+    def _library(ai: str) -> dict[str, Any] | None:
+        try:
+            return pick_library_asset(config, idea, scene, aspect=aspect_ratio, exclude_ids=exclude, ai=ai, library=library)
+        except Exception as exc:  # noqa: BLE001 - the library is an extra source; never fail the scene over it
+            logger.warning("Library lookup skipped", extra={"context": {"scene": scene_num, "error": str(exc)}})
+            return None
 
     orientation = "portrait" if aspect_ratio == "9:16" else "landscape"
     pexels_key = os.getenv("PEXELS_API_KEY", "").strip() if allow_external_apis else ""
@@ -1007,17 +1092,98 @@ def acquire_scene_visual(
     cloudflare_ok = allow_external_apis and cloudflare_image_configured()
     can_get_real_visual = (visual_mode in {"ai_image", "hybrid"} and bool(gemini_key or cloudflare_ok)) or (
         visual_mode in {"stock", "hybrid"} and bool(pexels_key or pixabay_key)
-    )
+    ) or (visual_mode == "clips" and allow_external_apis)
+
+    keywords = list(scene.get("stock_keywords") or []) or [
+        _clean_scene_keywords(scene.get("visual_prompt", ""), idea.get("title", "technology"))
+    ]
+
+    result: dict[str, Any] | None = None
+
+    def _try_stock() -> dict[str, Any] | None:
+        hit = None
+        if pexels_key:
+            metrics["stock_api_calls"] = int(metrics["stock_api_calls"]) + 1
+            hit = _try_pexels_stock(keywords, orientation=orientation, api_key=pexels_key)
+        if hit is None and pixabay_key:
+            metrics["stock_api_calls"] = int(metrics["stock_api_calls"]) + 1
+            hit = _try_pixabay_stock(keywords, orientation=orientation, api_key=pixabay_key)
+        return hit
+
+    def _try_ai() -> dict[str, Any] | None:
+        if not gemini_key and not cloudflare_ok:
+            return None
+        metrics["ai_image_calls"] = int(metrics["ai_image_calls"]) + 1
+        base_prompt = scene.get("visual_prompt") or f"{scene.get('narration', '')}, {config.visual_style}"
+        img_hit = generate_ai_image(
+            config,
+            prompt=(
+                f"One single cinematic still image, {orientation} composition, clear focal subject: "
+                f"{base_prompt}. {IMAGE_TEXT_GUARDRAIL}."
+            ),
+            aspect_ratio=aspect_ratio,
+            gemini_key=gemini_key,
+        )
+        if img_hit is not None and img_hit.get("provider") != "cloudflare_ai":
+            metrics["estimated_cost_usd"] = round(float(metrics["estimated_cost_usd"]) + 0.03, 5)
+        return img_hit
+
+    def _try_openverse() -> dict[str, Any] | None:
+        if not allow_external_apis:
+            return None
+        asset_id = find_openverse_picture(config, scene, aspect=aspect_ratio, category=category, exclude_ids=exclude, metrics=metrics)
+        return get_media(config.db_path, asset_id) if asset_id is not None else None
+
+    def _library_clip() -> dict[str, Any] | None:
+        try:
+            return pick_library_asset(config, idea, scene, aspect=aspect_ratio, exclude_ids=exclude, ai="exclude",
+                                      library=library, kind="video")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Library clip lookup skipped", extra={"context": {"scene": scene_num, "error": str(exc)}})
+            return None
+
+    def _try_stock_video() -> dict[str, Any] | None:
+        hit = None
+        if pexels_key:
+            metrics["stock_api_calls"] = int(metrics["stock_api_calls"]) + 1
+            hit = _try_pexels_stock(keywords, orientation=orientation, api_key=pexels_key, videos_only=True)
+        if hit is None and pixabay_key:
+            metrics["stock_api_calls"] = int(metrics["stock_api_calls"]) + 1
+            hit = _try_pixabay_stock(keywords, orientation=orientation, api_key=pixabay_key, videos_only=True)
+        return hit
+
+    def _try_wikimedia() -> dict[str, Any] | None:
+        if not allow_external_apis:
+            return None
+        asset_id = find_wikimedia_clip(config, scene, aspect=aspect_ratio, category=category, exclude_ids=exclude, metrics=metrics)
+        return get_media(config.db_path, asset_id) if asset_id is not None else None
+
+    # "clips" mode: your library's clips, then stock clips (with a key), then Wikimedia Commons footage.
+    clip_steps: list[tuple[str, Any]] = [("library", _library_clip), ("new", _try_stock_video), ("library", _try_wikimedia)]
+
+    def _first_clip() -> tuple[str, dict[str, Any]] | None:
+        for kind, step in clip_steps:
+            found = step()
+            if found is not None:
+                return kind, found
+        return None
 
     # Cache hit check: never regenerate or re-download existing scene asset unless forced.
     # Exception: a cached text card is only a fallback, so try again for a real visual when a source
     # is configured now (otherwise one failed run would leave the video as text slides forever).
     cached_file = None if force_regenerate else _find_cached_scene_asset(assets_dir, scene_num)
     upgrading_card = False
-    if cached_file is not None and can_get_real_visual:
+    if cached_file is not None:
         known_src = str(_known_asset_license(config, idea_id, scene_num, cached_file).get("license_source") or "")
-        if is_text_card_scene(scene, known_src):
+        if is_text_card_scene(scene, known_src) and (can_get_real_visual or any(_library(ai) for ai in lib_steps)):
             upgrading_card = True
+            cached_file = None
+    # In clips mode a scene that has a picture from an earlier run gets another try for a moving clip;
+    # if none is found the picture stays (no new AI picture is made for a scene that already has one).
+    pre_found: tuple[str, dict[str, Any]] | None = None
+    if cached_file is not None and visual_mode == "clips" and cached_file.suffix.lower() not in SUPPORTED_VIDEO_EXTENSIONS:
+        pre_found = _first_clip()
+        if pre_found is not None:
             cached_file = None
     if cached_file is not None:
         metrics["cache_hits"] = int(metrics["cache_hits"]) + 1
@@ -1057,48 +1223,32 @@ def acquire_scene_visual(
         if old_cached and old_cached.exists():
             old_cached.unlink(missing_ok=True)
 
-    keywords = list(scene.get("stock_keywords") or []) or [
-        _clean_scene_keywords(scene.get("visual_prompt", ""), idea.get("title", "technology"))
-    ]
-
-    result: dict[str, Any] | None = None
-
-    def _try_stock() -> dict[str, Any] | None:
-        hit = None
-        if pexels_key:
-            metrics["stock_api_calls"] = int(metrics["stock_api_calls"]) + 1
-            hit = _try_pexels_stock(keywords, orientation=orientation, api_key=pexels_key)
-        if hit is None and pixabay_key:
-            metrics["stock_api_calls"] = int(metrics["stock_api_calls"]) + 1
-            hit = _try_pixabay_stock(keywords, orientation=orientation, api_key=pixabay_key)
-        return hit
-
-    def _try_ai() -> dict[str, Any] | None:
-        if not gemini_key and not cloudflare_ok:
-            return None
-        metrics["ai_image_calls"] = int(metrics["ai_image_calls"]) + 1
-        base_prompt = scene.get("visual_prompt") or f"{scene.get('narration', '')}, {config.visual_style}"
-        img_hit = generate_ai_image(
-            config,
-            prompt=(
-                f"One single cinematic still image, {orientation} composition, clear focal subject: "
-                f"{base_prompt}. {IMAGE_TEXT_GUARDRAIL}."
-            ),
-            aspect_ratio=aspect_ratio,
-            gemini_key=gemini_key,
-        )
-        if img_hit is not None and img_hit.get("provider") != "cloudflare_ai":
-            metrics["estimated_cost_usd"] = round(float(metrics["estimated_cost_usd"]) + 0.03, 5)
-        return img_hit
-
-    if visual_mode == "ai_image":
-        result = _try_ai()
+    steps: list[tuple[str, Any]] = []
+    if pre_found is not None:
+        steps = [(pre_found[0], lambda: pre_found[1])]
+    elif visual_mode == "clips":
+        steps = [*clip_steps, ("library", lambda: _library("exclude")), ("library", _try_openverse),
+                 ("library", lambda: _library("only")), ("new", _try_ai)]
+    elif visual_mode == "ai_image":
+        steps = [("library", lambda: _library("only")), ("new", _try_ai)]
     elif visual_mode == "stock":
-        result = _try_stock()
+        steps = [("library", lambda: _library("exclude")), ("new", _try_stock), ("library", _try_openverse)]
     elif visual_mode == "hybrid":
-        result = _try_stock()
-        if result is None:
-            result = _try_ai()
+        steps = [("library", lambda: _library("exclude")), ("new", _try_stock), ("library", _try_openverse),
+                 ("library", lambda: _library("only")), ("new", _try_ai)]
+    for kind, step in steps:
+        found = step()
+        if found is None:
+            continue
+        if kind == "library":
+            used = _use_library_asset(config, idea, scene, found, assets_dir)
+            exclude.add(int(found["id"]))
+            metrics["library_hits"] = int(metrics["library_hits"]) + 1
+            if upgrading_card:
+                metrics["cards_upgraded"] = int(metrics["cards_upgraded"]) + 1
+            return used
+        result = found
+        break
 
     if result is None and allow_card_fallback:
         metrics["card_fallbacks"] = int(metrics["card_fallbacks"]) + 1
@@ -1166,7 +1316,88 @@ def acquire_scene_visual(
     updated["attribution_text"] = result["attribution"]
     updated["external_id"] = result["external_id"]
     updated["cached"] = False
+    updated["library_asset_id"] = None
+    updated["from_library"] = False
+    updated["match_reasons"] = []
+    if result.get("provider") != TEXT_CARD_PROVIDER:
+        lib_id = _save_hit_to_library(config, idea, scene, result, category)
+        if lib_id is not None:
+            updated["library_asset_id"] = lib_id
+            exclude.add(lib_id)
     return updated
+
+
+def _use_library_asset(
+    config: AppConfig, idea: dict[str, Any], scene: dict[str, Any], asset: dict[str, Any], assets_dir: Path
+) -> dict[str, Any]:
+    """Copy a library item into this video's scene folder and record its licence for the scene."""
+    scene_num = int(scene["scene_number"])
+    src = Path(asset["file_path"])
+    for stale in assets_dir.glob(f"scene_{scene_num:02d}.*"):
+        stale.unlink(missing_ok=True)
+    dest = assets_dir / f"scene_{scene_num:02d}{src.suffix.lower()}"
+    shutil.copyfile(src, dest)
+    credit = asset.get("attribution_text") or asset.get("license_source") or ""
+    _sync_scene_asset_db(
+        config=config,
+        idea_id=int(idea["id"]),
+        scene_num=scene_num,
+        asset_type=asset["kind"],
+        file_path=dest,
+        license_status=asset["license_status"],
+        license_source=asset.get("license_source") or asset.get("source_url") or "Media library",
+        attribution=credit or "Media library",
+        provider=asset.get("provider") or "library",
+        external_id=asset.get("external_id") or f"library_{asset['id']}",
+    )
+    updated = dict(scene)
+    updated.update(
+        asset_path=str(dest),
+        asset_type=asset["kind"],
+        provider=asset.get("provider") or "library",
+        license_status=asset["license_status"],
+        license_source=asset.get("license_source") or asset.get("source_url") or "Media library",
+        attribution_text=credit,
+        external_id=asset.get("external_id") or "",
+        cached=False,
+        library_asset_id=int(asset["id"]),
+        from_library=True,
+        match_reasons=list(asset.get("reasons") or [])[:4],
+    )
+    return updated
+
+
+def _save_hit_to_library(
+    config: AppConfig, idea: dict[str, Any], scene: dict[str, Any], result: dict[str, Any], category: str
+) -> int | None:
+    """Keep a new stock or AI picture in the media library (licence included) so it can be reused."""
+    try:
+        keywords = [str(k) for k in scene.get("stock_keywords") or []][:3]
+        title = (keywords[0] if keywords else str(scene.get("narration") or idea.get("title") or "Scene"))[:120]
+        is_ai = result.get("provider") in {"cloudflare_ai", "gemini_imagen"}
+        external = hashlib.sha256(result["bytes"]).hexdigest()[:16] if is_ai else str(result.get("external_id") or "")
+        source = str(result.get("license_source") or "")
+        ok, _msg, asset_id = add_media_asset(
+            config,
+            f"scene{result['ext']}",
+            result["bytes"],
+            title=title.strip().capitalize() or "Scene",
+            category=category,
+            license_status=result["license_status"],
+            license_source=source,
+            attribution_text="" if is_ai else str(result.get("attribution") or ""),
+            creator="AI picture" if is_ai else "",
+            provider=str(result.get("provider") or ""),
+            external_id=external,
+            source_url=source if source.startswith("http") else "",
+            proof={"saved_from": f"video {idea.get('id')} scene {scene.get('scene_number')}", "licence": result["license_status"],
+                   "source": source, "credit": result.get("attribution") or "", "prompt": scene.get("visual_prompt") or ""},
+            tags=sorted({w for k in keywords for w in k.lower().split() if len(w) > 2})[:12],
+        )
+        return int(asset_id) if asset_id is not None else None
+    except Exception as exc:  # noqa: BLE001 - saving a copy for later must never fail the scene
+        logger.warning("Could not save the new picture to the library", extra={"context": {"error": str(exc)}})
+        return None
 
 
 def run_auto_visuals_for_idea(
@@ -1216,6 +1447,11 @@ def run_auto_visuals_for_idea(
 
     _IMAGE_QUOTA_BLOCK.clear()  # re-check once per run (billing may have been turned on since)
     existing_manifest = None if force_regenerate else load_scenes_manifest(config, idea_id)
+    if existing_manifest and (str(existing_manifest.get("visual_mode") or "") == "clips") != (mode == "clips"):
+        # Switching between pictures and clips changes how the video is cut into scenes, so the old
+        # scenes (and their cached files, numbered by scene) can't be reused.
+        existing_manifest = None
+        force_regenerate = True
     if existing_manifest and existing_manifest.get("scenes"):
         scenes = list(existing_manifest["scenes"])
         card_scenes = [s for s in scenes if is_text_card_scene(s)]
@@ -1231,7 +1467,8 @@ def run_auto_visuals_for_idea(
             }
             scenes = [fresh.get(int(s["scene_number"]), s) for s in scenes]
     else:
-        raw_scenes = split_srt_into_scenes(idea)
+        min_sec, max_sec = scene_lengths_for_mode(mode)
+        raw_scenes = split_srt_into_scenes(idea, min_sec=min_sec, max_sec=max_sec)
         scenes = enrich_scenes_with_gemini(
             config,
             idea,
@@ -1241,6 +1478,15 @@ def run_auto_visuals_for_idea(
             allow_external_apis=allow_external_apis,
         )
 
+    from services.media_library_service import list_media
+
+    used_library: set[int] = set()
+    if not force_regenerate:
+        used_library = {int(s["library_asset_id"]) for s in scenes if s.get("library_asset_id")}
+    try:
+        library_snapshot = list_media(config.db_path)
+    except Exception:  # noqa: BLE001 - an unreadable library just means no library picks this run
+        library_snapshot = []
     acquired_scenes: list[dict[str, Any]] = []
     for scene in scenes:
         acquired = acquire_scene_visual(
@@ -1253,6 +1499,8 @@ def run_auto_visuals_for_idea(
             allow_card_fallback=allow_card_fallback,
             allow_external_apis=allow_external_apis,
             usage_metrics=usage_metrics,
+            exclude_library_ids=used_library,
+            library=library_snapshot,
         )
         acquired_scenes.append(acquired)
 
@@ -1330,6 +1578,12 @@ def _auto_visuals_summary(scenes: list[dict[str, Any]], metrics: dict[str, Any],
     total = len(scenes)
     cards = sum(1 for s in scenes if is_text_card_scene(s))
     msg = f"Auto Visuals ready: {total - cards} of {total} scene(s) have real pictures or clips."
+    if mode == "clips":
+        clips = sum(1 for s in scenes if s.get("asset_type") == "video")
+        msg = f"Visuals ready: {clips} of {total} scene(s) are moving clips."
+        if clips < total:
+            msg += (f" No matching clip was found for {total - clips} scene(s), so they use a picture"
+                    " (add your own clips to the Media Library, or pick one for the scene).")
     if metrics.get("cards_upgraded"):
         msg += f" Replaced {metrics['cards_upgraded']} old text card(s) with real visuals."
     if cards:
@@ -1393,6 +1647,7 @@ def regenerate_single_scene_visual(
         else (idea.get("video_aspect_ratio") or "16:9")
     )
     usage_metrics: dict[str, Any] = {}
+    taken = {int(s["library_asset_id"]) for s in scenes if s.get("library_asset_id")}
     updated_scene = acquire_scene_visual(
         config,
         idea,
@@ -1402,6 +1657,7 @@ def regenerate_single_scene_visual(
         force_regenerate=True,
         allow_card_fallback=allow_card_fallback,
         usage_metrics=usage_metrics,
+        exclude_library_ids=taken,
     )
     scenes[idx] = updated_scene
     save_scenes_manifest(
@@ -1419,6 +1675,145 @@ def regenerate_single_scene_visual(
         f"Regenerated visual for scene #{scene_number}",
     )
     return True, f"Regenerated Scene #{scene_number} via {updated_scene['provider']}.", updated_scene
+
+
+MIN_SCENE_SEC = 1.0
+
+
+def edit_scene(
+    config: AppConfig,
+    idea_id: int,
+    scene_number: int,
+    *,
+    motion: str | None = None,
+    transition: str | None = None,
+    duration: float | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Change one scene's camera motion, its transition into the next scene, or its length.
+
+    Length moves the cut with the next scene (the previous one for the last scene), so the video keeps
+    the voiceover's length and stays in sync. Each scene keeps at least 1 s.
+    """
+    from services.render_motion import MOTIONS, TRANSITIONS
+
+    manifest = load_scenes_manifest(config, idea_id)
+    if not manifest or not manifest.get("scenes"):
+        return False, "Create the video's scenes first.", None
+    scenes = [dict(s) for s in manifest["scenes"]]
+    idx = next((i for i, s in enumerate(scenes) if int(s["scene_number"]) == int(scene_number)), None)
+    if idx is None:
+        return False, f"Scene #{scene_number} not found.", None
+    sc = scenes[idx]
+    changes: list[str] = []
+    if motion is not None:
+        if motion != "auto" and motion not in MOTIONS:
+            return False, f"Unknown motion '{motion}'.", None
+        sc["motion"] = None if motion == "auto" else motion
+        changes.append(f"motion {motion.replace('_', ' ')}")
+    if transition is not None:
+        if transition != "auto" and transition not in TRANSITIONS:
+            return False, f"Unknown transition '{transition}'.", None
+        sc["transition"] = None if transition == "auto" else transition
+        changes.append(f"transition {transition.replace('_', ' ')}")
+    if duration is not None:
+        if len(scenes) < 2:
+            return False, "A video with one scene takes the voiceover's length.", None
+        other = idx + 1 if idx + 1 < len(scenes) else idx - 1
+        cur = float(sc.get("duration_sec") or 0)
+        pair = cur + float(scenes[other].get("duration_sec") or 0)
+        new = round(max(MIN_SCENE_SEC, min(float(duration), pair - MIN_SCENE_SEC)), 2)
+        if pair < 2 * MIN_SCENE_SEC:
+            return False, "These scenes are too short to move the cut.", None
+        sc["duration_sec"] = new
+        scenes[other]["duration_sec"] = round(pair - new, 2)
+        t = float(scenes[0].get("start_sec") or 0)
+        for s in scenes:  # keep start/end in step with the new lengths
+            s["start_sec"] = round(t, 3)
+            t += float(s.get("duration_sec") or 0)
+            s["end_sec"] = round(t, 3)
+        changes.append(f"length {new:.1f}s (scene {scenes[other]['scene_number']} now {pair - new:.1f}s)")
+    if not changes:
+        return False, "Nothing to change.", None
+    save_scenes_manifest(
+        config,
+        idea_id,
+        scenes,
+        visual_mode=str(manifest.get("visual_mode") or config.visual_mode),
+        visual_style=str(manifest.get("visual_style") or config.visual_style),
+        usage_metrics=manifest.get("usage_metrics"),
+    )
+    invalidate_downstream_approvals(config.db_path, idea_id, "Video Rendering", f"Scene #{scene_number}: " + ", ".join(changes))
+    return True, f"Scene {scene_number}: " + ", ".join(changes) + ".", scenes[idx]
+
+
+def _scene_aspect(idea: dict[str, Any]) -> str:
+    if idea.get("script_format") == "Shorts (30-60s)" or idea.get("target_format") == "Shorts (30-60s)":
+        return "9:16"
+    return str(idea.get("video_aspect_ratio") or "16:9")
+
+
+def library_candidates_for_scene(config: AppConfig, idea_id: int, scene_number: int) -> dict[str, Any]:
+    """Library pictures and clips ranked for one scene, marking the ones other scenes already use."""
+    from services.scene_selection_service import media_category_for, rank_library_for_scene, scene_terms
+
+    idea = db.get_video_idea(config.db_path, idea_id)
+    if not idea:
+        raise StudioError(f"Project #{idea_id} not found.")
+    manifest = load_scenes_manifest(config, idea_id) or {}
+    scenes = list(manifest.get("scenes") or [])
+    scene = next((s for s in scenes if int(s.get("scene_number") or 0) == int(scene_number)), None)
+    if scene is None:
+        raise StudioError(f"Scene #{scene_number} not found. Create the video's scenes first.")
+    taken = {int(s["library_asset_id"]): int(s["scene_number"]) for s in scenes
+             if s.get("library_asset_id") and int(s["scene_number"]) != int(scene_number)}
+    category = media_category_for(idea, [scene])
+    ranked = rank_library_for_scene(config, idea, scene, aspect=_scene_aspect(idea), category=category, exclude_ids=set(taken))
+    for item in ranked:
+        item["used_in_scene"] = taken.get(int(item["id"]))
+        item["current"] = int(item["id"]) == int(scene.get("library_asset_id") or 0)
+    return {"keywords": scene_terms(scene)["phrases"], "category": category, "candidates": ranked}
+
+
+def use_library_asset_for_scene(
+    config: AppConfig, idea_id: int, scene_number: int, asset_id: int
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Put one library picture or clip on a scene (refused if another scene of this video uses it)."""
+    from services.scene_selection_service import _usable
+
+    idea = db.get_video_idea(config.db_path, idea_id)
+    if not idea:
+        return False, f"Project #{idea_id} not found.", None
+    manifest = load_scenes_manifest(config, idea_id)
+    if not manifest or not manifest.get("scenes"):
+        return False, "Create the video's scenes first.", None
+    scenes = list(manifest["scenes"])
+    idx = next((i for i, s in enumerate(scenes) if int(s["scene_number"]) == int(scene_number)), None)
+    if idx is None:
+        return False, f"Scene #{scene_number} not found.", None
+    asset = get_media(config.db_path, int(asset_id))
+    if asset is None:
+        return False, "That item isn't in your media library.", None
+    problem = _usable(asset)
+    if problem:
+        return False, f"Can't use \"{asset['title']}\": {problem}", None
+    other = next((int(s["scene_number"]) for s in scenes
+                  if int(s.get("library_asset_id") or 0) == int(asset_id) and int(s["scene_number"]) != int(scene_number)), None)
+    if other is not None:
+        return False, f"Scene {other} already uses \"{asset['title']}\". Each item is used once per video.", None
+    assets_dir = get_project_assets_cache_dir(config, idea_id)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    updated = _use_library_asset(config, idea, scenes[idx], {**asset, "reasons": ["Chosen by you"]}, assets_dir)
+    scenes[idx] = updated
+    save_scenes_manifest(
+        config,
+        idea_id,
+        scenes,
+        visual_mode=str(manifest.get("visual_mode") or config.visual_mode),
+        visual_style=str(manifest.get("visual_style") or config.visual_style),
+        usage_metrics=manifest.get("usage_metrics"),
+    )
+    invalidate_downstream_approvals(config.db_path, idea_id, "Video Rendering", f"Library item chosen for scene #{scene_number}")
+    return True, f"Scene {scene_number} now uses \"{asset['title']}\".", updated
 
 
 def replace_single_scene_visual(
@@ -1481,6 +1876,8 @@ def replace_single_scene_visual(
     updated["license_status"] = license_status
     updated["license_source"] = license_source
     updated["cached"] = False
+    updated["library_asset_id"] = None
+    updated["from_library"] = False
     scenes[idx] = updated
     save_scenes_manifest(
         config,
@@ -1502,7 +1899,7 @@ def replace_single_scene_visual(
 def _main_cli() -> int:
     parser = argparse.ArgumentParser(description="YouTube AI Studio Auto Visuals CLI")
     parser.add_argument("--idea-id", type=int, required=True, help="Project ID in SQLite")
-    parser.add_argument("--mode", choices=["ai_image", "stock", "hybrid", "manual"], default=None)
+    parser.add_argument("--mode", choices=["ai_image", "stock", "hybrid", "clips", "manual"], default=None)
     parser.add_argument("--style", default=None, help="Override global VISUAL_STYLE")
     parser.add_argument("--force", action="store_true", help="Ignore asset cache and regenerate all scenes")
     parser.add_argument("--regenerate-scene", type=int, default=None, help="Regenerate only this scene number")

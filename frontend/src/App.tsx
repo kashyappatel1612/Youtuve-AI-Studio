@@ -17,6 +17,8 @@ const QualityPage = lazy(() => import("@/pages/Quality"));
 const PublishingPage = lazy(() => import("@/pages/Publishing"));
 const AnalyticsPage = lazy(() => import("@/pages/Analytics"));
 const SettingsPage = lazy(() => import("@/pages/Settings"));
+const MediaLibraryPage = lazy(() => import("@/pages/MediaLibrary"));
+const AutopilotPage = lazy(() => import("@/pages/Autopilot"));
 const ClassicPage = lazy(() => import("@/pages/ClassicPage"));
 const NotFound = lazy(() => import("@/pages/NotFound"));
 
@@ -50,6 +52,8 @@ const router = createBrowserRouter([
       { path: "publishing", element: wrap(<PublishingPage />) },
       { path: "analytics", element: wrap(<AnalyticsPage />) },
       { path: "settings", element: wrap(<SettingsPage />) },
+      { path: "media", element: wrap(<MediaLibraryPage />) },
+      { path: "make", element: wrap(<AutopilotPage />) },
       // Pages not rebuilt yet point to the working page in the classic studio.
       ...NAV_ITEMS.filter((i) => i.phase).map((i) => ({ path: i.path.slice(1), element: wrap(<ClassicPage />) })),
       { path: "*", element: wrap(<NotFound />) },

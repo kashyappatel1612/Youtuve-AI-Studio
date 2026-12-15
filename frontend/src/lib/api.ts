@@ -17,6 +17,11 @@ import type {
   VoiceData,
   VoiceCheck,
   ProductionData,
+  SceneLibraryData,
+  MixPreviewResult,
+  ProductionTracks,
+  VideoDeletePreview,
+  VideoDeleteResult,
   ThumbnailData,
   SeoData,
   SeoReview,
@@ -29,6 +34,15 @@ import type {
   AnalyticsData,
   Retention,
   SettingsData,
+  MusicLibrary,
+  MusicSearch,
+  MusicLicence,
+  MediaKind,
+  MediaLibraryData,
+  MediaSearch,
+  MediaDetail,
+  AutopilotData,
+  AutopilotRun,
 } from "./types";
 
 /** Error with the server's plain-language message (FastAPI's `detail`). */
@@ -91,6 +105,14 @@ export const api = {
     notes: string;
     submit_for_approval: boolean;
   }) => request<{ project: Project; message: string }>("/projects", { method: "POST", body: JSON.stringify(body) }),
+  // Autopilot
+  autopilot: () => request<AutopilotData>("/autopilot"),
+  autopilotRun: (id: number) => request<AutopilotRun>(`/autopilot/${id}`),
+  autopilotStart: (body: { topic: string; format: string; language: string; category: string; audience: string; notes: string; visual_mode: string }) =>
+    request<AutopilotRun>("/autopilot", post(body)),
+  autopilotRetry: (id: number) => request<AutopilotRun>(`/autopilot/${id}/retry`, { method: "POST" }),
+  autopilotPublish: (id: number, body: { privacy: "private" | "unlisted" | "public" }) =>
+    request<AutopilotRun>(`/autopilot/${id}/publish`, post(body)),
   refreshChannelStats: () => request<{ ok: boolean; videos: number }>("/channel/refresh-stats", { method: "POST" }),
 
   // Approval Center
@@ -151,12 +173,38 @@ export const api = {
 
   // Video Production
   production: (id: number) => request<ProductionData>(`/production/${id}`),
-  createVideo: (id: number, body: { style: string; mode: string; music: string; aspect: string; force: boolean }) =>
+  createVideo: (
+    id: number,
+    body: {
+      style: string;
+      mode: string;
+      music: string;
+      aspect: string;
+      force: boolean;
+      motion: string;
+      transition: string;
+      voice_volume: number;
+      music_volume: number;
+    },
+  ) =>
     request<ProductionData>(`/production/${id}/create`, post(body)),
   redoScene: (id: number, scene: number, prompt: string) =>
     request<ProductionData & { message: string }>(`/production/${id}/scenes/${scene}/redo`, post({ prompt })),
   replaceScene: (id: number, scene: number, file: File, license_status: string, license_source: string) =>
     request<ProductionData & { message: string }>(`/production/${id}/scenes/${scene}/replace`, form({ file, license_status, license_source })),
+  productionTracks: (id: number, music: string, music_volume: number, voice_volume: number) =>
+    request<ProductionTracks>(
+      `/production/${id}/tracks?${new URLSearchParams({ music, music_volume: String(music_volume), voice_volume: String(voice_volume) })}`,
+    ),
+  editScene: (id: number, scene: number, body: { motion?: string; transition?: string; duration?: number }) =>
+    request<ProductionData & { message: string }>(`/production/${id}/scenes/${scene}`, { ...post(body), method: "PATCH" }),
+  videoDeletePreview: (id: number) => request<VideoDeletePreview>(`/videos/${id}/delete-preview`),
+  deleteVideo: (id: number) => request<VideoDeleteResult>(`/videos/${id}?confirm=${id}`, { method: "DELETE" }),
+  mixPreview: (id: number, body: { music: string; voice_volume: number; music_volume: number }) =>
+    request<MixPreviewResult>(`/production/${id}/mix-preview`, post(body)),
+  sceneLibrary: (id: number, scene: number) => request<SceneLibraryData>(`/production/${id}/scenes/${scene}/library`),
+  useSceneLibrary: (id: number, scene: number, asset_id: number) =>
+    request<ProductionData & { message: string }>(`/production/${id}/scenes/${scene}/library`, post({ asset_id })),
   attachRender: (id: number, file: File) => request<ProductionData & { message: string }>(`/production/${id}/attach`, form({ file })),
   resumeProduction: (id: number) => request<ProductionData & { message: string }>(`/production/${id}/resume`, post({})),
 
@@ -202,11 +250,54 @@ export const api = {
     request<SettingsData & { message: string }>(`/settings/preferences`, { method: "PUT", body: JSON.stringify(body) }),
   saveMusic: (body: { mode: "auto" | "off"; volume: number }) =>
     request<SettingsData & { message: string }>(`/settings/music`, { method: "PUT", body: JSON.stringify(body) }),
-  addTrack: (body: { file: File; title: string; license_status: string; license_source: string; attribution_text: string; cc_variant: string; mood: string }) =>
-    request<SettingsData & { message: string }>(`/settings/music/tracks`, form(body)),
-  removeTrack: (id: number) => request<SettingsData & { message: string }>(`/settings/music/tracks/${id}`, { method: "DELETE" }),
   probeRenderers: () => request<SettingsData & { ok: boolean; message: string }>(`/settings/renderers/probe`, post({})),
   testRender: () => request<SettingsData & { message: string }>(`/settings/renderers/test`, post({})),
+  musicLibrary: () => request<MusicLibrary>(`/library/music`),
+  musicSearch: (category: string, q: string, page: number) =>
+    request<MusicSearch>(`/library/music/search?category=${encodeURIComponent(category)}&q=${encodeURIComponent(q)}&page=${page}`),
+  musicDownload: (id: string, category: string) =>
+    request<MusicLibrary & { ok: boolean; message: string; track_id: number | null }>(`/library/music/download`, post({ id, category })),
+  musicUpload: (body: {
+    file: File;
+    title: string;
+    creator: string;
+    category: string;
+    license_status: string;
+    license_source: string;
+    license_url: string;
+    attribution_text: string;
+    cc_variant: string;
+    mood: string;
+  }) => request<MusicLibrary & { message: string }>(`/library/music/upload`, form(body)),
+  musicEdit: (id: number, body: { category?: string; title?: string; mood?: string; favourite?: boolean }) =>
+    request<MusicLibrary & { message: string }>(`/library/music/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  musicDelete: (id: number, confirmUsed = false) =>
+    request<MusicLibrary & { message: string }>(`/library/music/${id}${confirmUsed ? "?confirm_used=true" : ""}`, { method: "DELETE" }),
+  musicLicence: (id: number) => request<MusicLicence>(`/library/music/${id}/licence`),
+  mediaLibrary: (kind: MediaKind) => request<MediaLibraryData>(`/library/media?kind=${kind}`),
+  mediaSearch: (p: { provider: string; kind: MediaKind; category: string; q: string; orientation: string; page: number }) =>
+    request<MediaSearch>(`/library/media/search?${new URLSearchParams({ ...p, page: String(p.page) })}`),
+  mediaDownload: (body: { provider: string; kind: MediaKind; id: string; category: string }) =>
+    request<MediaLibraryData & { ok: boolean; message: string; asset_id: number | null }>(`/library/media/download`, post(body)),
+  mediaUpload: (body: {
+    file: File;
+    title: string;
+    creator: string;
+    category: string;
+    license_status: string;
+    license_source: string;
+    license_url: string;
+    attribution_text: string;
+    cc_variant: string;
+    tags: string;
+  }) => request<MediaLibraryData & { message: string }>(`/library/media/upload`, form(body)),
+  mediaEdit: (id: number, body: { category?: string; title?: string; favourite?: boolean; tags?: string[]; not_duplicate?: boolean }) =>
+    request<MediaLibraryData & { message: string }>(`/library/media/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  mediaDelete: (id: number, confirmUsed = false) =>
+    request<MediaLibraryData & { message: string }>(`/library/media/${id}${confirmUsed ? "?confirm_used=true" : ""}`, { method: "DELETE" }),
+  mediaUnused: (kind: MediaKind, category: string, confirm: boolean) =>
+    request<Partial<MediaLibraryData> & { ok: boolean; count: number; message: string }>(`/library/media/delete-unused`, post({ kind, category, confirm })),
+  mediaDetail: (id: number) => request<MediaDetail>(`/library/media/${id}`),
 };
 
 function form(fields: Record<string, string | boolean | File | null | undefined>): RequestInit {

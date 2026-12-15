@@ -5,17 +5,17 @@ import {
   Cpu,
   Info,
   KeyRound,
+  Library,
   Music,
   PlayCircle,
   Plug,
   Save,
   ScrollText,
   SlidersHorizontal,
-  Trash2,
-  Upload,
   XCircle,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { Link } from "react-router";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useSettings } from "@/lib/queries";
@@ -148,18 +148,9 @@ function MusicTab({ d }: { d: SettingsData }) {
   const apply = useApply();
   const [mode, setMode] = useState(d.music.mode);
   const [vol, setVol] = useState(d.music.volume);
-  const [remove, setRemove] = useState<number | null>(null);
   const saveM = useMutation({ mutationFn: () => api.saveMusic({ mode, volume: vol }), onSuccess: apply, onError: (e: Error) => toast.error(e.message) });
-  const del = useMutation({
-    mutationFn: (id: number) => api.removeTrack(id),
-    onSuccess: (r) => {
-      apply(r);
-      setRemove(null);
-    },
-    onError: (e: Error) => toast.error(e.message),
-  });
   const dirty = mode !== d.music.mode || Math.abs(vol - d.music.volume) > 0.001;
-  const doomed = d.music.tracks.find((t) => t.id === remove);
+  const usable = d.music.tracks.filter((t) => !t.problems.length).length;
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
       <div className="min-w-0 space-y-4">
@@ -185,119 +176,23 @@ function MusicTab({ d }: { d: SettingsData }) {
             </Button>
           </div>
         </Card>
-        <Card>
-          <CardHeader title={`Library · ${d.music.tracks.length} track${d.music.tracks.length === 1 ? "" : "s"}`} description="Only tracks without problems are used." />
-          <ul className="divide-y divide-border p-4 pt-0">
-            {d.music.tracks.map((t) => (
-              <li key={t.id} className="flex items-start gap-3 py-2.5">
-                {t.problems.length ? <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" aria-label="Not usable" /> : <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-label="Usable" />}
-                <div className="min-w-0 flex-1 text-sm">
-                  <p className="truncate text-text">{t.title}</p>
-                  <p className="text-xs text-muted">
-                    {t.license} {t.cc_variant} · {t.duration ? `${Math.round(t.duration)}s` : "length unknown"} · {t.mood || "any mood"}
-                  </p>
-                  {t.problems.map((pr) => (
-                    <p key={pr} className="text-xs text-danger">
-                      {pr}
-                    </p>
-                  ))}
-                </div>
-                <Button size="icon" variant="ghost" aria-label={`Remove ${t.title}`} onClick={() => setRemove(t.id)}>
-                  <Trash2 className="h-4 w-4" aria-hidden />
-                </Button>
-              </li>
-            ))}
-            {!d.music.tracks.length && <li className="py-6 text-center text-sm text-faint">No tracks yet. Videos are made without music until you add one.</li>}
-          </ul>
-        </Card>
       </div>
-      <AddTrack d={d} />
-      <ConfirmDialog
-        open={remove != null}
-        onOpenChange={(o) => !o && setRemove(null)}
-        tone="danger"
-        title={`Remove “${doomed?.title || "this track"}”?`}
-        description="The track and its file in the studio's music folder are deleted. Videos already made keep their sound."
-        confirmLabel="Remove"
-        loading={del.isPending}
-        onConfirm={() => remove != null && del.mutate(remove)}
-      />
-    </div>
-  );
-}
-
-function AddTrack({ d }: { d: SettingsData }) {
-  const apply = useApply();
-  const [file, setFile] = useState<File | null>(null);
-  const [title, setTitle] = useState("");
-  const [license, setLicense] = useState("");
-  const [cc, setCc] = useState("");
-  const [source, setSource] = useState("");
-  const [credit, setCredit] = useState("");
-  const [mood, setMood] = useState("");
-  const [formKey, setFormKey] = useState(0);
-  const isCc = /creative commons/i.test(license);
-  const m = useMutation({
-    mutationFn: () => api.addTrack({ file: file as File, title, license_status: license, license_source: source, attribution_text: credit, cc_variant: isCc ? cc : "", mood }),
-    onSuccess: (r) => {
-      apply(r);
-      setFile(null);
-      setTitle("");
-      setSource("");
-      setCredit("");
-      setMood("");
-      setFormKey((k) => k + 1);
-    },
-  });
-  return (
-    <Card key={formKey} className="min-w-0">
-      <CardHeader icon={<Upload className="h-4 w-4" aria-hidden />} title="Add a track" description="Only music you may use on a monetised channel: YouTube Audio Library, bought licences, or CC0 / CC BY." />
-      <div className="space-y-3 p-4 pt-0">
-        <Field label="File (MP3, WAV, M4A or OGG)" htmlFor="tr-file">
-          <Input id="tr-file" type="file" accept=".mp3,.wav,.m4a,.ogg" onChange={(e) => setFile(e.target.files?.[0] || null)} />
-        </Field>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Title" htmlFor="tr-title">
-            <Input id="tr-title" value={title} maxLength={120} onChange={(e) => setTitle(e.target.value)} />
-          </Field>
-          <Field label="Mood (optional)" htmlFor="tr-mood">
-            <Input id="tr-mood" value={mood} maxLength={60} placeholder="calm, upbeat, tech" onChange={(e) => setMood(e.target.value)} />
-          </Field>
-        </div>
-        <Field label="Licence" htmlFor="tr-lic">
-          <Select id="tr-lic" value={license} onChange={(e) => setLicense(e.target.value)}>
-            <option value="">Choose the licence…</option>
-            {d.music.licenses.map((l) => (
-              <option key={l}>{l}</option>
-            ))}
-          </Select>
-        </Field>
-        {isCc && (
-          <Field label="Creative Commons type" htmlFor="tr-cc" hint="NC (non-commercial) and ND types aren't allowed on a monetised channel.">
-            <Select id="tr-cc" value={cc} onChange={(e) => setCc(e.target.value)}>
-              <option value="">Choose…</option>
-              {d.music.cc_variants.map((v) => (
-                <option key={v}>{v}</option>
-              ))}
-            </Select>
-          </Field>
-        )}
-        <Field label="Where the licence comes from" htmlFor="tr-src" hint="A link, licence ID or receipt number.">
-          <Input id="tr-src" value={source} maxLength={300} onChange={(e) => setSource(e.target.value)} />
-        </Field>
-        <Field label="Credit text" htmlFor="tr-credit" hint="Required for CC BY: it's added to the description.">
-          <Input id="tr-credit" value={credit} maxLength={300} placeholder="Track by Artist (CC BY 4.0) link" onChange={(e) => setCredit(e.target.value)} />
-        </Field>
-        {m.error && (
-          <p role="alert" className="rounded-md border border-danger/30 bg-danger/8 p-3 text-xs text-danger">
-            {(m.error as Error).message}
+      <Card className="min-w-0">
+        <CardHeader icon={<Library className="h-4 w-4" aria-hidden />} title={`Track library · ${usable} ready`} description="Tracks are found, imported, sorted by category and removed in the Media Library, with each track's licence proof." />
+        <div className="space-y-3 p-4 pt-0 text-sm">
+          <p className="text-muted">
+            {d.music.tracks.length
+              ? `${d.music.tracks.length} track${d.music.tracks.length === 1 ? "" : "s"} in the library; ${usable} can be used.`
+              : "No tracks yet. Videos are made without music until you add one."}
           </p>
-        )}
-        <Button variant="primary" onClick={() => m.mutate()} loading={m.isPending} disabled={!file || !license}>
-          <Upload className="h-4 w-4" aria-hidden /> Add to library
-        </Button>
-      </div>
-    </Card>
+          <Link to="/media">
+            <Button variant="secondary">
+              <Music className="h-4 w-4" aria-hidden /> Open Media Library
+            </Button>
+          </Link>
+        </div>
+      </Card>
+    </div>
   );
 }
 

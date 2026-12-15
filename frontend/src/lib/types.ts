@@ -282,7 +282,65 @@ export type ProductionScene = {
   license: string;
   license_source: string;
   safety_flagged: boolean;
+  keywords: string[];
+  mood: string;
+  library_asset_id: number | null;
+  from_library: boolean;
+  match_reasons: string[];
+  motion: string;
+  transition: string;
+  clip_fallback: boolean;
 };
+export type ProductionTracks = {
+  duration_sec: number;
+  voice_sec: number;
+  voice: number[];
+  music: number[] | null;
+  music_title: string;
+  captions: { start: number; end: number; text: string }[];
+  scenes: { number: number; start: number; end: number }[];
+};
+export type SceneLibraryCandidate = MediaAsset & {
+  score: number;
+  matched: string[];
+  strong_match: boolean;
+  reasons: string[];
+  used_in_scene: number | null;
+  current: boolean;
+};
+export type SceneLibraryData = { keywords: string[]; category: string; candidates: SceneLibraryCandidate[] };
+export type MusicPick = {
+  category: string;
+  moods: string[];
+  track: { title: string; creator: string; mood: string; category: string; url: string | null } | null;
+  reasons: string[];
+};
+export type AudioReport = {
+  duration_sec: number;
+  tail_sec: number;
+  loudness_before_lufs: number | null;
+  loudness_lufs: number | null;
+  target_lufs: number;
+  true_peak_dbtp: number | null;
+  ceiling_dbtp: number;
+  gain_db: number;
+  limited_samples: number;
+  music: string;
+  gain_capped: boolean;
+};
+export type RenderReport = {
+  resolution: string;
+  resolution_reason: string;
+  motion: string;
+  transition: string;
+  low_res_scenes: { scene: number; size: string; upscale: number }[];
+  audio: Partial<AudioReport>;
+  backend: string;
+  qa?: RenderChecks;
+};
+export type RenderCheck = { key: string; label: string; status: "PASS" | "WARN" | "FAIL"; details: string; fix: string };
+export type RenderChecks = { passed: boolean; fails: number; warns: number; checks: RenderCheck[] };
+export type MixPreviewResult = { url: string; track: string; summary: string; report: AudioReport };
 export type ProductionTask = {
   phase: "visuals" | "rendering" | "done" | "failed";
   ok: boolean | null;
@@ -315,14 +373,27 @@ export type ProductionData = {
   export_package: { exists: boolean; folder: string };
   scenes: ProductionScene[];
   scene_meta: { visual_mode: string; visual_style: string; usage: Record<string, unknown> };
-  settings: { style: string; mode: string; music: string; aspect: string };
+  settings: {
+    style: string;
+    mode: string;
+    music: string;
+    aspect: string;
+    motion: string;
+    transition: string;
+    voice_volume: number;
+    music_volume: number;
+  };
+  render_report: RenderReport | null;
   options: {
     styles: string[];
     modes: { key: string; label: string }[];
-    music: { key: string; label: string }[];
+    music: { key: string; label: string; url?: string | null }[];
     music_tracks: number;
+    motions: { key: string; label: string }[];
+    transitions: { key: string; label: string }[];
     licenses: string[];
   };
+  music_pick: MusicPick;
   jobs: PipelineJobRow[];
   logs: LogRow[];
 };
@@ -565,4 +636,202 @@ export type SettingsData = {
   } | null;
   storage: { db_size: string; logs_size: string };
   log_problems: { time: string; level: string; where: string; message: string }[];
+};
+
+export type MusicCategory = { key: string; label: string; count: number };
+
+export type LibraryTrack = {
+  id: number;
+  url: string | null;
+  title: string;
+  creator: string;
+  category: string;
+  category_label: string;
+  mood: string;
+  cc_variant: string;
+  license_status: string;
+  license_source: string;
+  license_url: string;
+  source_url: string;
+  attribution_text: string;
+  provider: string;
+  external_id: string;
+  duration_seconds: number | null;
+  file_size: number | null;
+  favourite: boolean;
+  has_license_proof: boolean;
+  downloaded_at: string | null;
+  usage_count: number;
+  last_used_at: string | null;
+  tags: string[];
+  problems: string[];
+};
+
+export type MusicLibrary = {
+  categories: MusicCategory[];
+  tracks: LibraryTrack[];
+  usable: number;
+  target: number;
+  licenses: string[];
+  cc_variants: string[];
+};
+
+export type MusicCandidate = {
+  id: string;
+  title: string;
+  creator: string;
+  creator_url: string;
+  duration_seconds: number | null;
+  license: string;
+  license_url: string;
+  source: string;
+  landing_url: string;
+  preview_url: string;
+  genres: string[];
+  tags: string[];
+  attribution: string;
+  needs_credit: boolean;
+  in_library_id: number | null;
+};
+
+export type MusicSearch = {
+  category: string;
+  terms: string[];
+  page: number;
+  has_more: boolean;
+  result_count: number;
+  results: MusicCandidate[];
+};
+
+export type MusicLicence = {
+  track: LibraryTrack;
+  proof: Record<string, unknown> | null;
+  usage: { idea_id: number | null; used_at: string | null; role: string; title: string }[];
+};
+
+export type MediaKind = "image" | "video";
+
+export type MediaAsset = {
+  id: number;
+  kind: MediaKind;
+  url: string | null;
+  thumb_url: string | null;
+  title: string;
+  creator: string;
+  category: string;
+  category_label: string;
+  width: number | null;
+  height: number | null;
+  orientation: "landscape" | "portrait" | "square" | "unknown";
+  low_res: boolean;
+  duration_seconds: number | null;
+  file_size: number | null;
+  provider: string;
+  external_id: string;
+  source_url: string;
+  license_status: string;
+  cc_variant: string;
+  license_url: string;
+  license_source: string;
+  attribution_text: string;
+  has_license_proof: boolean;
+  favourite: boolean;
+  duplicate_of: number | null;
+  downloaded_at: string | null;
+  usage_count: number;
+  last_used_at: string | null;
+  tags: string[];
+  problems: string[];
+};
+
+export type MediaProvider = { key: string; label: string; ready: boolean; env: string; licence: string };
+
+export type MediaLibraryData = {
+  kind: MediaKind;
+  categories: MusicCategory[];
+  assets: MediaAsset[];
+  providers: MediaProvider[];
+  licenses: string[];
+  cc_variants: string[];
+};
+
+export type MediaCandidate = {
+  id: string;
+  provider: string;
+  kind: MediaKind;
+  title: string;
+  creator: string;
+  width: number | null;
+  height: number | null;
+  duration_seconds: number | null;
+  thumb_url: string;
+  preview_url: string;
+  license: string;
+  license_url: string;
+  landing_url: string;
+  source: string;
+  needs_credit: boolean;
+  tags: string[];
+  in_library_id: number | null;
+};
+
+export type MediaSearch = {
+  provider: string;
+  kind: MediaKind;
+  category: string;
+  terms: string[];
+  page: number;
+  has_more: boolean;
+  results: MediaCandidate[];
+};
+
+export type MediaDetail = {
+  asset: MediaAsset;
+  proof: Record<string, unknown> | null;
+  usage: { idea_id: number | null; scene_number: number | null; used_at: string | null; title: string }[];
+};
+
+export type VideoDeletePreview = {
+  id: number;
+  title: string;
+  rows: Record<string, number>;
+  row_total: number;
+  files: number;
+  bytes: number;
+  youtube_ids: string[];
+  busy: string;
+};
+export type VideoDeleteResult = {
+  id: number;
+  title: string;
+  rows: number;
+  files: number;
+  bytes: number;
+  left_behind: string[];
+  youtube_ids: string[];
+};
+
+// Autopilot: topic in, finished video out, then one Publish click.
+export type AutopilotStep = { key: string; label: string; state: "done" | "active" | "failed" | "waiting" };
+export type AutopilotRun = Project & {
+  phase: "running" | "failed" | "stopped" | "ready" | "published";
+  message: string;
+  steps: AutopilotStep[];
+  visual_mode: string;
+  started_at: string | null;
+  seo_description: string;
+  seo_hashtags: string;
+  publishing: {
+    connected: boolean;
+    uploaded: PublishDetail["uploaded"];
+    task: UploadTask | null;
+    last_failure: PublishHistoryRow | null;
+    blockers: string[];
+  } | null;
+};
+export type AutopilotData = {
+  runs: AutopilotRun[];
+  visual_modes: { key: string; label: string }[];
+  default_visual_mode: string;
+  rendering_on: boolean;
 };

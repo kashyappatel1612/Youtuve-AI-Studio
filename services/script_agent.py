@@ -38,6 +38,8 @@ RETENTION RULES (viewers decide in the first 2-3 seconds whether to keep watchin
   Write numbers and symbols the way they are spoken; no emojis, hashtags, markdown or brackets in narration.
 - Use concrete examples the target audience recognises from their own life.
 - The CTA must be one short line, after the payoff, never before it.
+- The hook is spoken first and Scene 1 is spoken right after it: Scene 1's narration must NOT repeat
+  the hook; it continues from it. Never say the same sentence twice anywhere in the script.
 """
 
 _SHORTS_EXTRA_RULES = """SHORTS RULES:
@@ -52,6 +54,29 @@ _SHORTS_MAX_SPOKEN_WORDS = 170
 # Long-form targets 750-1150 spoken words (about 5-8 minutes of narration). Below this the
 # "5-10 minute" video comes out at 3-4 minutes, so the draft gets one expansion retry.
 _LONGFORM_MIN_SPOKEN_WORDS = 600
+
+
+def remove_repeated_opening(opening_hook: str, scenes: list[Any]) -> list[Any]:
+    """Drop the hook (or a repeat of the previous scene's ending) from the start of each scene's narration.
+
+    The voiceover reads hook, then Scene 1, then Scene 2...; a scene that starts with the line just before it
+    would be heard twice.
+    """
+    from services.tts_providers import strip_leading_repeat
+
+    out: list[Any] = []
+    previous = opening_hook
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            out.append(scene)
+            continue
+        narration = str(scene.get("narration") or "").strip()
+        cleaned = strip_leading_repeat(previous, narration)
+        if cleaned != narration:
+            logger.info("Removed a repeated opening from scene %s", scene.get("scene_number"))
+        out.append({**scene, "narration": cleaned})
+        previous = cleaned or previous
+    return out
 
 
 def count_spoken_words(opening_hook: str, scenes: list[dict[str, Any]], conclusion: str, cta: str) -> int:
@@ -281,6 +306,7 @@ Return a single JSON object with keys:
 
     if not opening_hook or not isinstance(scenes, list) or not scenes:
         raise AIProviderError("AI provider returned an incomplete script (missing hook or scenes).")
+    scenes = remove_repeated_opening(opening_hook, scenes)
 
     rendered = format_script_as_text(
         title=script_title,
