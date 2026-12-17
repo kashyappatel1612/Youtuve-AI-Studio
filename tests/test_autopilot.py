@@ -86,10 +86,12 @@ class TestAutopilot(unittest.TestCase):
                 if a["idea_id"] == idea_id and a["gate_stage"] == gate]
 
     def test_topic_runs_to_ready_without_publishing(self) -> None:
-        run = self._start(visual_mode="clips")
+        run = self._start(visual_mode="clips", voice_rate="+10%")
         self.assertEqual(run["phase"], "ready")
         self.assertTrue(all(s["state"] == "done" for s in run["steps"]))
-        self.assertEqual(self.pipeline_calls, [{"idea_id": run["id"], "visual_mode": "clips", "require_script_approval": False}])
+        self.assertEqual(self.pipeline_calls, [{"idea_id": run["id"], "visual_mode": "clips", "require_script_approval": False,
+                                               "speech_rate": "+10%"}])
+        self.assertEqual(run["voice_rate"], "+10%")
         topic = self._decisions(run["id"], "Topic Approval")
         self.assertTrue(any(a["decision"] == "Approved" and "typing this topic" in a["reviewer_notes"] for a in topic))
         # Nothing approved for publishing and nothing uploaded until the person presses Publish.
@@ -135,7 +137,7 @@ class TestAutopilot(unittest.TestCase):
         from api.routes_autopilot import PublishBody, autopilot_publish, autopilot_retry
 
         self.pipeline_ok = False
-        run = self._start()
+        run = self._start(voice_rate="-10%")
         self.assertEqual(run["phase"], "failed")
         self.assertIn("daily limit", run["message"])
         self.assertEqual([s["state"] for s in run["steps"]][:3], ["done", "done", "failed"])
@@ -145,6 +147,16 @@ class TestAutopilot(unittest.TestCase):
         again = autopilot_retry(run["id"])
         self.assertEqual(again["phase"], "ready")
         self.assertEqual(len(self.pipeline_calls), 2)
+        # Try again keeps the speed chosen at the start.
+        self.assertEqual([c["speech_rate"] for c in self.pipeline_calls], ["-10%", "-10%"])
+
+    def test_speed_defaults_and_rejects_unknown_values(self) -> None:
+        run = self._start()
+        self.assertEqual(self.pipeline_calls[0]["speech_rate"], run["voice_rate"])
+        self.assertIn(run["voice_rate"], {"-15%", "-10%", "-5%", "+0%", "+5%", "+10%", "+15%", "+20%"})
+        with self.assertRaises(HTTPException) as e:
+            self._start(voice_rate="+90%")
+        self.assertEqual(e.exception.status_code, 422)
 
 
 if __name__ == "__main__":

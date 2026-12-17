@@ -818,6 +818,7 @@ export type AutopilotRun = Project & {
   message: string;
   steps: AutopilotStep[];
   visual_mode: string;
+  voice_rate: string;
   started_at: string | null;
   seo_description: string;
   seo_hashtags: string;
@@ -833,5 +834,7 @@ export type AutopilotData = {
   runs: AutopilotRun[];
   visual_modes: { key: string; label: string }[];
   default_visual_mode: string;
+  voice_rates: string[];
+  default_voice_rate: string;
   rendering_on: boolean;
 };
