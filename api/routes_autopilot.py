@@ -124,6 +124,7 @@ def _detail(cfg, idea: dict[str, Any]) -> dict[str, Any]:
         "message": message,
         "steps": steps,
         "visual_mode": draft.get("visual_mode") or "",
+        "voice_rate": draft.get("voice_rate") or "",
         "started_at": iso(run.get("started")) if run.get("started") else draft.get("started_at"),
         "seo_description": idea.get("seo_description") or "",
         "seo_hashtags": idea.get("seo_hashtags") or "",
@@ -141,11 +142,23 @@ def _detail(cfg, idea: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _pipeline(cfg, idea_id: int) -> None:
+def _rates() -> tuple[str, ...]:
+    from api.routes_studio import TTS_RATES
+
+    return TTS_RATES
+
+
+def _default_rate(cfg) -> str:
+    return cfg.tts_default_rate if cfg.tts_default_rate in _rates() else "+0%"
+
+
+def _pipeline(cfg, idea_id: int, voice_rate: str = "") -> None:
     from services.orchestrator_service import run_automated_production_for_idea
 
     try:
-        ok, msg = run_automated_production_for_idea(cfg, idea_id, require_script_approval=False)
+        ok, msg = run_automated_production_for_idea(
+            cfg, idea_id, require_script_approval=False, speech_rate=voice_rate or None
+        )
         if not ok:
             db.update_video_idea_fields(cfg.db_path, idea_id, stage_status="Blocked", last_error=str(msg)[:1000])
         _set_run(idea_id, phase="done" if ok else "failed", message=msg, finished=time.time())
@@ -155,7 +168,7 @@ def _pipeline(cfg, idea_id: int) -> None:
         _set_run(idea_id, phase="failed", message=msg, finished=time.time())
 
 
-def _start(cfg, idea_id: int, visual_mode: str) -> None:
+def _start(cfg, idea_id: int, visual_mode: str, voice_rate: str = "") -> None:
     from api.routes_production import _busy
 
     busy = _busy(cfg, idea_id)
@@ -164,7 +177,7 @@ def _start(cfg, idea_id: int, visual_mode: str) -> None:
         raise HTTPException(status_code=409, detail=busy or "This video is already being made.")
     run_cfg = dataclasses.replace(cfg, visual_mode=visual_mode) if visual_mode else cfg
     _set_run(idea_id, phase="running", message="", started=time.time(), finished=None)
-    threading.Thread(target=_pipeline, args=(run_cfg, idea_id), daemon=True, name=f"autopilot-{idea_id}").start()
+    threading.Thread(target=_pipeline, args=(run_cfg, idea_id, voice_rate), daemon=True, name=f"autopilot-{idea_id}").start()
 
 
 class StartBody(BaseModel):
@@ -175,6 +188,7 @@ class StartBody(BaseModel):
     audience: str = Field("", max_length=200)
     notes: str = Field("", max_length=2000)
     visual_mode: str = ""
+    voice_rate: str = Field("", max_length=8)
 
 
 @router.get("/autopilot")
@@ -189,6 +203,8 @@ def autopilot_list() -> dict[str, Any]:
         "runs": runs[:30],
         "visual_modes": [{"key": k, "label": v} for k, v in _visual_modes().items()],
         "default_visual_mode": cfg.visual_mode,
+        "voice_rates": list(_rates()),
+        "default_voice_rate": _default_rate(cfg),
         "rendering_on": bool(cfg.ffmpeg_enabled),
     }
 
@@ -207,6 +223,9 @@ def autopilot_start(body: StartBody) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="Unknown language.")
     if body.visual_mode and body.visual_mode not in _visual_modes():
         raise HTTPException(status_code=422, detail="Choose one of the listed visual styles.")
+    if body.voice_rate and body.voice_rate not in _rates():
+        raise HTTPException(status_code=422, detail="Choose one of the listed voiceover speeds.")
+    voice_rate = body.voice_rate or _default_rate(cfg)
     if not cfg.ffmpeg_enabled:
         raise HTTPException(
             status_code=409,
@@ -225,7 +244,8 @@ def autopilot_start(body: StartBody) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=msg or "Could not create the video.")
     db.save_step_draft(
         cfg.db_path, idea_id, DRAFT_KEY,
-        {"started_at": datetime.now(timezone.utc).isoformat(), "visual_mode": body.visual_mode or cfg.visual_mode},
+        {"started_at": datetime.now(timezone.utc).isoformat(), "visual_mode": body.visual_mode or cfg.visual_mode,
+         "voice_rate": voice_rate},
     )
     ok_gate, gate_msg = submit_for_approval(cfg.db_path, idea_id, "Topic Approval", cfg.ffmpeg_enabled)
     if ok_gate:
@@ -237,7 +257,7 @@ def autopilot_start(body: StartBody) -> dict[str, Any]:
     if not ok_gate:
         raise HTTPException(status_code=409, detail=f"Created video #{idea_id}, but couldn't record the topic approval: {gate_msg}")
     db.log_activity(cfg.db_path, "Autopilot", "Autopilot Started", f"#{idea_id} {body.topic.strip()}", idea_id=idea_id)
-    _start(cfg, idea_id, body.visual_mode)
+    _start(cfg, idea_id, body.visual_mode, voice_rate)
     return _detail(cfg, db.get_video_idea(cfg.db_path, idea_id) or {"id": idea_id})
 
 
@@ -265,7 +285,8 @@ def autopilot_retry(idea_id: int) -> dict[str, Any]:
     db.update_video_idea_fields(cfg.db_path, idea_id, stage_status="In Progress", last_error="")
     draft = (idea.get("step_drafts") or {}).get(DRAFT_KEY) or {}
     mode = str(draft.get("visual_mode") or "")
-    _start(cfg, idea_id, mode if mode in _visual_modes() else "")
+    rate = str(draft.get("voice_rate") or "")
+    _start(cfg, idea_id, mode if mode in _visual_modes() else "", rate if rate in _rates() else "")
     return _detail(cfg, db.get_video_idea(cfg.db_path, idea_id) or idea)
 
 

@@ -108,7 +108,7 @@ export const api = {
   // Autopilot
   autopilot: () => request<AutopilotData>("/autopilot"),
   autopilotRun: (id: number) => request<AutopilotRun>(`/autopilot/${id}`),
-  autopilotStart: (body: { topic: string; format: string; language: string; category: string; audience: string; notes: string; visual_mode: string }) =>
+  autopilotStart: (body: { topic: string; format: string; language: string; category: string; audience: string; notes: string; visual_mode: string; voice_rate: string }) =>
     request<AutopilotRun>("/autopilot", post(body)),
   autopilotRetry: (id: number) => request<AutopilotRun>(`/autopilot/${id}/retry`, { method: "POST" }),
   autopilotPublish: (id: number, body: { privacy: "private" | "unlisted" | "public" }) =>

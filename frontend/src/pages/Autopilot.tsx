@@ -87,6 +87,7 @@ function StartForm({ data, onStarted }: { data: AutopilotData | undefined; onSta
   const [category, setCategory] = useState("AI");
   const [language, setLanguage] = useState("");
   const [visual, setVisual] = useState("");
+  const [rate, setRate] = useState("");
   const [audience, setAudience] = useState("");
   const [notes, setNotes] = useState("");
   const [more, setMore] = useState(false);
@@ -98,6 +99,7 @@ function StartForm({ data, onStarted }: { data: AutopilotData | undefined; onSta
   }, [meta]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (data && !visual) setVisual(data.default_visual_mode);
+    if (data && !rate) setRate(data.default_voice_rate);
   }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = useMutation({
@@ -121,7 +123,7 @@ function StartForm({ data, onStarted }: { data: AutopilotData | undefined; onSta
       return;
     }
     setError("");
-    start.mutate({ topic: topic.trim(), format, category, language, audience, notes, visual_mode: visual });
+    start.mutate({ topic: topic.trim(), format, category, language, audience, notes, visual_mode: visual, voice_rate: rate });
   };
 
   if (!meta || !data) {
@@ -169,6 +171,15 @@ function StartForm({ data, onStarted }: { data: AutopilotData | undefined; onSta
               {data.visual_modes.map((m) => (
                 <option key={m.key} value={m.key}>
                   {m.label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Voiceover speed" htmlFor="ap-rate" hint="+0% is natural. Shorts often sound better at +5% to +10%.">
+            <Select id="ap-rate" value={rate} onChange={(e) => setRate(e.target.value)}>
+              {data.voice_rates.map((r) => (
+                <option key={r} value={r}>
+                  {r === "+0%" ? "Normal (+0%)" : `${r.startsWith("-") ? "Slower" : "Faster"} (${r})`}
                 </option>
               ))}
             </Select>
@@ -261,7 +272,7 @@ function RunDetail({ run }: { run: AutopilotRun }) {
             <Badge tone={PHASE[run.phase].tone}>{PHASE[run.phase].label}</Badge>
           </span>
         }
-        description={`${run.format === "short" ? "Short" : "Long-form"} · ${run.language || "default language"}`}
+        description={`${run.format === "short" ? "Short" : "Long-form"} · ${run.language || "default language"}${run.voice_rate ? ` · voice ${run.voice_rate}` : ""}`}
         action={<DeleteVideoButton id={run.id} title={run.title} />}
       />
       <CardBody className="space-y-5">

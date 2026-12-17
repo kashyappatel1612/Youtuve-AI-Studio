@@ -229,6 +229,7 @@ def run_automated_production_for_idea(
     ai_provider_instance: AIProvider | None = None,
     use_ai_for_seo: bool = False,
     require_script_approval: bool | None = None,
+    speech_rate: str | None = None,
 ) -> tuple[bool, str]:
     """Automate Script (when hybrid) -> Voiceover -> Visuals -> Rendering Plan -> Thumbnail -> SEO -> Final Preview -> Publishing Approval.
 
@@ -292,7 +293,8 @@ def run_automated_production_for_idea(
                 voice_name=recommended_voice(
                     language_for_idea(idea).key, idea.get("voiceover_voice") or config.tts_default_voice
                 ),
-                speech_rate=idea.get("voiceover_rate") or config.tts_default_rate,
+                # The speed chosen when the video was started (Autopilot), else the last one used.
+                speech_rate=speech_rate or idea.get("voiceover_rate") or config.tts_default_rate,
                 provider_instance=tts_provider_instance,
             )
             if not ok_vo:
